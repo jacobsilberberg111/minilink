@@ -1,0 +1,70 @@
+# MiniLink
+
+A small Windows app for living with a headless Mac mini: see whether it's up, watch its CPU, memory, disk and
+network, use its screen, open a terminal, move files, and wake or restart it. It sits in the tray and notifies you
+when the Mac goes offline or comes back.
+
+Built with [Tauri 2](https://tauri.app): a Rust core (SSH via `russh`, a local VNC bridge, Bonjour discovery,
+Wake-on-LAN, monitoring) and a plain-JS web UI (noVNC for the screen, xterm.js for the terminal). The installer
+is about 4 MB.
+
+## Install
+
+Run `src-tauri/target/release/bundle/nsis/MiniLink_0.1.0_x64-setup.exe`. It installs for your user only; no admin
+needed.
+
+## Set up the Mac (once)
+
+A brand-new Mac has to go through Apple's setup before anything can reach it over the network. Plug it into a TV or
+monitor with HDMI and connect a keyboard and mouse for this part.
+
+1. Finish Apple's setup: join your network (Ethernet is best) and create an account. Note the account name and
+   password.
+2. **System Settings → General → Sharing**: turn on **Screen Sharing** and **Remote Login**.
+3. Click ⓘ next to Remote Login and turn on **Allow full disk access for remote users** (needed for Files).
+4. Unplug the screen. In MiniLink, press **Scan**, pick the Mac, and sign in with that account.
+5. On the Overview tab, press **Fix power settings** so the Mac never sleeps, wakes for network access, and
+   restarts after a power cut.
+
+Prefer the command line? Copy `mac/setup-mac.sh` to the Mac and run `bash setup-mac.sh` in Terminal.
+
+Tips for a Mac with no screen:
+- An HDMI "dummy plug" gives sharper, faster screen sharing.
+- With FileVault on, a Mac that restarts after a power cut can sit at its unlock screen until someone types the
+  password. Leave it off if you want the Mac to come back unattended.
+- Turning on automatic login (Users & Groups) brings your apps back after a restart.
+
+## What it does
+
+| Tab | |
+| --- | --- |
+| Overview | Online status, uptime, CPU / memory / storage / network with history, busiest processes, an always-on health checklist with one-click fixes, power menu (display off, sleep, restart, shut down), Wake-on-LAN |
+| Screen | macOS Screen Sharing in the window. Fit-to-window, Ctrl acts as ⌘ (toggle), shortcut menu (Spotlight, ⌘Tab, Force Quit…), clipboard sync both ways, quality slider, full screen (F11) |
+| Terminal | A real shell on the Mac. Ctrl+Shift+C / Ctrl+Shift+V copy and paste |
+| Files | Browse the Mac, upload (button or drag and drop), download, rename, new folder, move to Trash |
+| Settings | Start with Windows, keep running in the tray, notifications, saved login, forget this Mac |
+
+Security notes: the password is stored in Windows Credential Manager (only if you tick "Remember"). The Mac's SSH
+host key is pinned on first connect and you're warned if it changes. The screen bridge listens only on 127.0.0.1
+behind a random per-launch token. Sudo passwords are sent over the encrypted SSH channel on stdin, never on a
+command line.
+
+## Develop
+
+Needs Node 20+, Rust (MSVC toolchain), and WebView2 (built into Windows 11).
+
+```bash
+npm install
+npm run build          # release build + installer
+npx tauri build --debug --no-bundle   # quick debug build
+npm test               # Rust unit tests (stats parser, MAC parsing)
+```
+
+Layout:
+- `src-tauri/src/lib.rs`: app state, background monitor, tray, all commands
+- `src-tauri/src/ssh.rs`: SSH connect/auth, exec, sudo, shell, SFTP
+- `src-tauri/src/stats.rs`: the stats script that runs on the Mac, and its parser
+- `src-tauri/src/vnc.rs`: WebSocket ↔ TCP bridge for noVNC
+- `src-tauri/src/net.rs`: name resolution, port probes, Wake-on-LAN, Bonjour discovery
+- `src/`: the UI (one module per tab)
+- `mac/setup-mac.sh`: optional Mac-side setup script

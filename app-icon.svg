@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d2430"/>
+      <stop offset="1" stop-color="#0b0e13"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f6f9"/>
+      <stop offset="1" stop-color="#c9ced6"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#b4bac4"/>
+      <stop offset="1" stop-color="#8d949f"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#bg)"/>
+  <rect x="32.5" y="32.5" width="959" height="959" rx="219.5" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+  <!-- Mac mini: top face and front edge -->
+  <rect x="212" y="372" width="600" height="250" rx="70" fill="url(#top)"/>
+  <path d="M212 520 h600 v42 a70 70 0 0 1 -70 70 h-460 a70 70 0 0 1 -70 -70 z" fill="url(#front)"/>
+  <rect x="212" y="372" width="600" height="190" rx="70" fill="url(#top)"/>
+  <!-- status light -->
+  <circle cx="742" cy="596" r="13" fill="#34c759"/>
+  <circle cx="742" cy="596" r="30" fill="#34c759" fill-opacity="0.18"/>
+  <!-- signal arcs -->
+  <g fill="none" stroke="#5ac8fa" stroke-linecap="round" stroke-width="30">
+    <path d="M430 300 a120 120 0 0 1 164 0" stroke-opacity="0.95"/>
+    <path d="M382 252 a190 190 0 0 1 260 0" stroke-opacity="0.6"/>
+  </g>
+  <circle cx="512" cy="336" r="20" fill="#5ac8fa"/>
+  <!-- stand shadow -->
+  <ellipse cx="512" cy="700" rx="250" ry="18" fill="#000" fill-opacity="0.35"/>
+</svg>
