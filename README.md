@@ -42,7 +42,21 @@ Tips for a Mac with no screen:
 | Screen | macOS Screen Sharing in the window. Fit-to-window, Ctrl acts as ⌘ (toggle), shortcut menu (Spotlight, ⌘Tab, Force Quit…), clipboard sync both ways, quality slider, full screen (F11) |
 | Terminal | A real shell on the Mac. Ctrl+Shift+C / Ctrl+Shift+V copy and paste |
 | Files | Browse the Mac, upload (button or drag and drop), download, rename, new folder, move to Trash |
-| Settings | Start with Windows, keep running in the tray, notifications, saved login, forget this Mac |
+| Settings | Start with Windows, keep running in the tray, notifications, saved login, forget this Mac, virtual display |
+
+### No monitor? Black screen
+
+A Mac with nothing plugged into its display ports only has a placeholder screen (macOS lists it as a plain
+"Display" with no connection type). Apple's own Screen Sharing app can draw on it, but other VNC viewers, MiniLink
+included, see black. Two fixes:
+
+- **HDMI dummy plug** (about $10): makes macOS think a monitor is attached. Reliable, works from boot.
+- **MiniLink's virtual display** (experimental): Settings → Virtual display, or *Add a virtual display* on the
+  black-screen hint. MiniLink installs `mac/virtual-display.js` as a LaunchAgent
+  (`~/Library/LaunchAgents/app.minilink.virtualdisplay.plist`) that creates a virtual monitor through macOS's
+  private `CGVirtualDisplay` API, the one BetterDisplay and DeskPad use, and makes it the main display. It runs only
+  while you're logged in, so pair it with automatic login. Its log is at
+  `~/Library/Logs/MiniLink/virtual-display.log`. Turn it off from the same card to remove it.
 
 Security notes: the password is stored in Windows Credential Manager (only if you tick "Remember"). The Mac's SSH
 host key is pinned on first connect and you're warned if it changes. The screen bridge listens only on 127.0.0.1

@@ -1,7 +1,9 @@
 import RFB from '@novnc/novnc';
 import { h, icon, toast } from './ui.js';
-import { invoke, store, subscribe } from './store.js';
+import { invoke, listen, store, subscribe } from './store.js';
 import { readText, writeText, macToPc } from './clipboard.js';
+import { enableVirtualDisplay, ensureVirtualDisplay } from './vdisplay.js';
+import { slog, logLines, clearLog, onLog } from './screenlog.js';
 
 // X11 keysyms. macOS Screen Sharing treats Super as the Command key.
 const XK = {
@@ -9,8 +11,35 @@ const XK = {
   space: 0x20, Tab: 0xff09, Escape: 0xff1b, q: 0x71, w: 0x77, h: 0x68, n: 0x6e, '3': 0x33, '4': 0x34, '5': 0x35, F3: 0xffc0,
 };
 
+// RFB encoding numbers (from noVNC's core/encodings.js, which the package doesn't export).
+const ENC = { raw: 0, copyRect: 1, rre: 2, hextile: 5, zlib: 6, tight: 7, zrle: 16, jpeg: 21, h264: 50, tightPng: -260 };
+const PSEUDO = { desktopSize: -223, lastRect: -224, cursor: -239, desktopName: -307, compressLevel0: -256 };
+const ENC_NAMES = Object.fromEntries(Object.entries(ENC).map(([k, v]) => [v, k]));
+// Pseudo-encodings: messages about the session rather than pixels.
+const PSEUDO_NAMES = {
+  [-223]: 'DesktopSize', [-224]: 'LastRect', [-239]: 'Cursor', [-258]: 'QEMUExtendedKeyEvent',
+  [-261]: 'QEMULedEvent', [-307]: 'DesktopName', [-308]: 'ExtendedDesktopSize', [-309]: 'Xvp',
+  [-312]: 'Fence', [-313]: 'ContinuousUpdates', [-316]: 'ExtendedMouseButtons',
+  [0x574d5664]: 'VMwareCursor', [-1063131698]: 'ExtendedClipboard',
+};
+const encName = (e) => ENC_NAMES[e] ?? PSEUDO_NAMES[e]
+  ?? (e >= -32 && e <= -23 ? `QualityLevel${e + 32}` : e >= -256 && e <= -247 ? `CompressLevel${e + 256}` : String(e));
+
+// Picture formats, most efficient first. If the Mac's picture arrives black, MiniLink steps down
+// this list: "auto" is noVNC's full list (H.264, Tight, JPEG…), "raw" is uncompressed and
+// understood by every VNC server.
+const FORMATS = [
+  { id: 'auto', label: 'Auto (fastest)' },
+  { id: 'basic', label: 'Basic', encodings: [ENC.copyRect, ENC.zrle, ENC.hextile, ENC.zlib, ENC.rre, ENC.raw] },
+  { id: 'raw', label: 'Raw (most compatible)', encodings: [ENC.copyRect, ENC.raw] },
+];
+
+// For now the picture-format fallback is off: always use noVNC's default formats and don't step
+// down when the picture is black. Flip this back on to re-enable the Format picker and fallback.
+const FORMAT_FALLBACK = false;
+
 const PREFS_KEY = 'minilink.screen';
-const prefs = Object.assign({ scale: true, ctrlAsCmd: true, quality: 6, syncClipboard: true }, safeLoad());
+const prefs = Object.assign({ scale: true, ctrlAsCmd: true, quality: 6, syncClipboard: true, format: 'auto' }, safeLoad());
 
 function safeLoad() {
   try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); } catch { return {}; }
@@ -27,6 +56,14 @@ let lastClipFromMac = null;
 let visible = false;
 let wantConnected = false;
 let blackCheck = null;
+// Format of the current connection, the formats tried since the user pressed Connect,
+// and the next format to reconnect with after the current session closes.
+let format = prefs.format;
+let triedFormats = [];
+let nextFormat = null;
+let diag = null;
+// The Mac login password, kept for typing into the lock screen when the user asks.
+let macPassword = '';
 
 const combos = [
   { label: 'Spotlight', keys: ['Super_L', 'space'], hint: '⌘ Space' },
@@ -89,19 +126,31 @@ function setState(s) {
     : [icon('play', 14), 'Connect']));
 }
 
-export async function connect() {
+/** Connects to the Mac's screen. `fmt` is only passed when stepping down to a simpler format. */
+export async function connect(fmt) {
   if (rfb || state === 'connecting') return;
+  const fallback = typeof fmt === 'string';
+  format = !FORMAT_FALLBACK ? 'auto' : fallback ? fmt : prefs.format;
+  if (!fallback) triedFormats = [];
+  triedFormats.push(format);
   wantConnected = true;
   setState('connecting');
-  setOverlay('loading', 'Connecting to the screen…');
+  slog(`── ${fallback ? 'reconnecting' : 'connecting'} to the screen (format ${format}, Mac ${store.status?.online ? 'online' : 'offline'}, SSH ${store.status?.ssh_connected ? 'connected' : 'not connected'})`);
+  setOverlay('loading', 'Getting the Mac’s virtual display ready…');
+  // For now the Screen tab always uses the virtual display.
+  await ensureVirtualDisplay(slog);
+  setOverlay('loading', fallback ? 'Reconnecting…' : 'Connecting to the screen…');
   let info;
   try {
     info = await invoke('vnc_info');
   } catch (e) {
+    slog(`couldn't get screen connection info: ${e}`);
     setState('error');
     setOverlay('error', 'Can’t open the screen', String(e));
     return;
   }
+  slog(`Screen Sharing port is ${info.reachable ? 'open' : 'closed'}; signing in as ${info.username}`);
+  macPassword = info.password;
   if (!info.reachable) {
     setState('error');
     const s = store.status;
@@ -140,20 +189,37 @@ export async function connect() {
   rfb.focusOnClick = true;
   rfb.showDotCursor = true;
   installKeyRemap(rfb);
+  installFormat(rfb, format);
+  diag = installLogging(rfb);
 
   rfb.addEventListener('connect', () => {
+    slog(`signed in: RFB ${rfb._rfbVersion}, auth type ${rfb._rfbAuthScheme}${rfb._rfbAuthScheme === 30 ? ' (Apple)' : ''}, screen ${rfb._fbWidth}x${rfb._fbHeight} "${rfb._fbName}"`);
+    startSampler();
     setState('connected');
     setOverlay(null);
     rfb.focus();
     syncClipboardToMac();
+    checkLock();
     clearTimeout(blackCheck);
-    blackCheck = setTimeout(checkForBlack, 5000);
+    // On a format fallback the display was already woken, so check sooner and skip the extra nudge.
+    const stepping = triedFormats.length > 1;
+    blackCheck = setTimeout(() => checkForBlack(stepping), stepping ? 3500 : 5000);
   });
   rfb.addEventListener('disconnect', (e) => {
     const clean = e.detail?.clean;
+    slog(`disconnected (${clean ? 'clean' : 'unexpected'}); picture updates this session: ${JSON.stringify(diag?.rects || {})}`);
+    stopSampler();
     rfb = null;
     clearTimeout(blackCheck);
     r.blackHint.hidden = true;
+    r.lockHint.hidden = true;
+    if (nextFormat && wantConnected) {
+      const f = nextFormat;
+      nextFormat = null;
+      setState('idle');
+      connect(f);
+      return;
+    }
     if (!wantConnected) {
       setState('idle');
       setOverlay('idle', 'Screen disconnected', null, [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
@@ -164,10 +230,12 @@ export async function connect() {
       'This happens when the Mac restarts, sleeps, or someone else takes over the session.',
       [h('button.btn.primary', { onclick: connect }, icon('refresh', 14), 'Reconnect')]);
   });
-  rfb.addEventListener('credentialsrequired', () => {
+  rfb.addEventListener('credentialsrequired', (e) => {
+    slog(`Mac asked for credentials (${(e.detail?.types || []).join(', ') || 'password'})`);
     rfb.sendCredentials({ username: info.username, password: info.password });
   });
   rfb.addEventListener('securityfailure', (e) => {
+    slog(`sign-in refused: ${e.detail?.reason || `status ${e.detail?.status}`}`);
     wantConnected = false;
     setState('error');
     setOverlay('error', 'The Mac refused the login',
@@ -182,6 +250,7 @@ export async function connect() {
     try { await writeText(text); } catch { /* ignore */ }
   });
   rfb.addEventListener('desktopname', (e) => {
+    slog(`desktop name: "${e.detail?.name || ''}"`);
     r.title.textContent = e.detail?.name || 'Screen';
   });
 }
@@ -193,8 +262,10 @@ async function wakeDisplay(announce = false) {
   }
   try {
     await invoke('wake_display');
+    slog('sent wake-up to the Mac’s display (caffeinate -u in the login session)');
     if (announce) toast('Sent a wake-up to the Mac’s display', 'success');
   } catch (e) {
+    slog(`wake-up failed: ${e}`);
     if (announce) toast(`Couldn’t wake the display: ${e}`, 'error');
   }
 }
@@ -219,8 +290,16 @@ function looksBlack() {
 
 async function checkForBlack(retried = false) {
   if (!rfb || state !== 'connected') return;
-  if (!looksBlack()) {
+  const black = looksBlack();
+  slog(`black-screen check${retried ? ' (after wake-up)' : ''}: ${black ? 'black' : 'picture OK'}`);
+  if (!black) {
     r.blackHint.hidden = true;
+    // Remember the format that produced a picture so next time starts there.
+    if (FORMAT_FALLBACK && prefs.format !== format) {
+      prefs.format = format;
+      savePrefs();
+      r.formatSelect.value = format;
+    }
     return;
   }
   if (!retried) {
@@ -229,7 +308,307 @@ async function checkForBlack(retried = false) {
     blackCheck = setTimeout(() => checkForBlack(true), 3000);
     return;
   }
-  r.blackHint.hidden = false;
+  // Still black: step down to the next simpler picture format, if any is left to try.
+  const next = FORMAT_FALLBACK
+    && FORMATS.slice(FORMATS.findIndex((f) => f.id === format) + 1).find((f) => !triedFormats.includes(f.id));
+  if (next) {
+    nextFormat = next.id;
+    rfb.disconnect();
+    return;
+  }
+  // The lock-screen hint explains a black picture better, so don't stack this one on top of it.
+  if (r.lockHint.hidden) r.blackHint.hidden = false;
+}
+
+async function isLocked() {
+  if (!store.status?.ssh_connected) return null;
+  try {
+    return await invoke('screen_locked');
+  } catch (e) {
+    slog(`couldn't check the lock state: ${e}`);
+    return null;
+  }
+}
+
+/** Shows the unlock hint when the Mac's session is locked. */
+async function checkLock() {
+  const locked = await isLocked();
+  if (locked === null) return;
+  slog(`Mac session is ${locked ? 'LOCKED (lock screen showing)' : 'unlocked'}`);
+  if (locked && rfb) {
+    r.blackHint.hidden = true;
+    r.lockHint.hidden = false;
+  }
+}
+
+const SHIFTED = '~!@#$%^&*()_+{}|:"<>?';
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+/** Types text as key presses, the way a keyboard would. */
+async function typeText(text) {
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    const keysym = (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff) ? cp : 0x01000000 + cp;
+    const shift = /[A-Z]/.test(ch) || SHIFTED.includes(ch);
+    if (shift) rfb.sendKey(XK.Shift_L, 'ShiftLeft', true);
+    rfb.sendKey(keysym, null, true);
+    rfb.sendKey(keysym, null, false);
+    if (shift) rfb.sendKey(XK.Shift_L, 'ShiftLeft', false);
+    await sleep(25);
+  }
+}
+
+/**
+ * Unlocks the Mac by typing the saved password into the lock screen (whose password field has
+ * focus while locked). Only types after confirming over SSH that the session really is locked,
+ * so the password never lands in some other app.
+ */
+async function unlock() {
+  if (!rfb) return;
+  if (!macPassword) {
+    toast('MiniLink doesn’t have your Mac password. Type it into the screen yourself.', 'info');
+    return;
+  }
+  const locked = await isLocked();
+  if (locked !== true) {
+    toast(locked === false ? 'The Mac isn’t locked.' : 'Couldn’t confirm the Mac is locked, so MiniLink won’t type your password.', 'info');
+    r.lockHint.hidden = true;
+    return;
+  }
+  r.lockHint.hidden = true;
+  slog(`typing the password into the lock screen (${[...macPassword].length} characters) and pressing Return`);
+  await typeText(macPassword);
+  rfb.sendKey(0xff0d, 'Enter'); // Return
+  await sleep(3000);
+  const still = await isLocked();
+  slog(`after unlocking: session is ${still ? 'still locked' : still === false ? 'unlocked' : 'unknown'}`);
+  if (still) {
+    toast('The Mac is still locked. Click into the screen and type your password yourself.', 'error', 7000);
+    r.lockHint.hidden = false;
+    return;
+  }
+  toast('Unlocked', 'success');
+  // If the picture is still black, start a fresh session now that the desktop is showing.
+  await sleep(1500);
+  if (rfb && looksBlack()) {
+    slog('still black after unlocking; reconnecting');
+    reconnectFresh();
+  }
+}
+
+/** Replaces noVNC's encoding list with a simpler one, for servers whose picture arrives black. */
+function installFormat(client, id) {
+  const f = FORMATS.find((x) => x.id === id);
+  if (!f?.encodings) return;
+  client._sendEncodings = function () {
+    RFB.messages.clientEncodings(this._sock, [
+      ...f.encodings,
+      PSEUDO.compressLevel0 + this._compressionLevel,
+      PSEUDO.desktopSize, PSEUDO.lastRect, PSEUDO.desktopName, PSEUDO.cursor,
+    ]);
+  };
+}
+
+/** Wraps one of noVNC's internal methods, if it exists. */
+function wrap(client, name, fn) {
+  const orig = client[name];
+  if (typeof orig !== 'function') return;
+  client[name] = function (...args) {
+    return fn.call(this, orig, args);
+  };
+}
+
+/**
+ * Hooks noVNC's internals to log the session: state changes, framebuffer resizes, pseudo-encoding
+ * messages, the first picture rectangles, and internal errors. Returns counters for the sampler.
+ */
+function installLogging(client) {
+  const d = { rects: {}, rectsSinceSample: 0, logged: 0 };
+  wrap(client, '_updateConnectionState', function (orig, [s]) {
+    slog(`viewer state: ${s}`);
+    return orig.call(this, s);
+  });
+  wrap(client, '_fail', function (orig, [details]) {
+    slog(`viewer error: ${details}`);
+    return orig.call(this, details);
+  });
+  wrap(client, '_resize', function (orig, [w, h]) {
+    slog(`framebuffer is ${w}x${h}`);
+    return orig.call(this, w, h);
+  });
+  wrap(client, '_handleRect', function (orig, args) {
+    const e = this._FBU.encoding;
+    const { x, y, width, height } = this._FBU;
+    const done = orig.apply(this, args);
+    if (done && !(e in ENC_NAMES)) slog(`mac sent ${encName(e)} ${x},${y} ${width}x${height}`);
+    return done;
+  });
+  wrap(client, '_handleDataRect', function (orig, args) {
+    const { encoding: e, x, y, width, height } = this._FBU;
+    const done = orig.apply(this, args);
+    if (done) {
+      const name = encName(e);
+      d.rects[name] = (d.rects[name] || 0) + 1;
+      d.rectsSinceSample++;
+      if (d.logged < 25) {
+        d.logged++;
+        slog(`picture update ${d.logged}: ${name} at ${x},${y} size ${width}x${height}`);
+        if (d.logged === 25) slog('(further picture updates are counted, not listed)');
+      }
+    }
+    return done;
+  });
+  wrap(client, '_handleEndOfContinuousUpdates', function (orig, args) {
+    slog('mac supports continuous updates; turning them on');
+    return orig.apply(this, args);
+  });
+  return d;
+}
+
+/** One-time hook: log the picture formats we ask the Mac for. */
+const origClientEncodings = RFB.messages.clientEncodings;
+RFB.messages.clientEncodings = function (sock, encs) {
+  slog(`asked for formats: ${encs.map(encName).join(', ')}`);
+  return origClientEncodings.call(this, sock, encs);
+};
+
+/** Brightness of a grid of points on the picture. */
+function samplePicture() {
+  const canvas = r.canvasHost.querySelector('canvas');
+  if (!canvas?.width) return null;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const pts = [];
+    for (const fy of [0.01, 1 / 6, 0.5, 5 / 6]) {
+      for (const fx of [1 / 6, 0.5, 5 / 6]) {
+        pts.push([...ctx.getImageData(Math.floor(canvas.width * fx), Math.floor(canvas.height * fy), 1, 1).data]);
+      }
+    }
+    const lum = pts.map(([pr, pg, pb]) => Math.round(0.299 * pr + 0.587 * pg + 0.114 * pb));
+    return {
+      size: `${canvas.width}x${canvas.height}`,
+      avg: Math.round(lum.reduce((a, b) => a + b, 0) / lum.length),
+      max: Math.max(...lum),
+      transparent: pts.every((p) => p[3] === 0),
+      menuBar: lum.slice(0, 3),
+    };
+  } catch {
+    return null;
+  }
+}
+
+let sampler = null;
+function startSampler() {
+  stopSampler();
+  const started = Date.now();
+  let last = null;
+  let lastLogged = 0;
+  sampler = setInterval(() => {
+    if (!rfb) return stopSampler();
+    const s = samplePicture();
+    if (!s) return;
+    const now = Date.now();
+    const changed = !last || Math.abs(s.avg - last.avg) >= 3 || s.max !== last.max || s.transparent !== last.transparent || s.size !== last.size;
+    // Every half second for the first 20s (where flicker happens), then on change or every 10s.
+    const due = now - started < 20000 ? changed || now - lastLogged > 2000 : changed || now - lastLogged > 10000;
+    if (due) {
+      const look = s.transparent ? 'nothing drawn yet' : s.max <= 12 ? 'black' : s.avg < 40 ? 'very dark' : 'picture';
+      slog(`picture check: ${look} (avg brightness ${s.avg}, brightest ${s.max}, menu bar ${s.menuBar.join('/')}), ${s.size}, ${diag?.rectsSinceSample ?? 0} updates since last check`);
+      if (diag) diag.rectsSinceSample = 0;
+      lastLogged = now;
+    }
+    last = s;
+  }, 500);
+}
+function stopSampler() {
+  clearInterval(sampler);
+  sampler = null;
+}
+
+function toggleLog(show) {
+  r.logPanel.hidden = !show;
+  r.logBtn.classList.toggle('active', show);
+  r.logPanel.parentElement?.classList.toggle('log-open', show);
+  if (show) {
+    r.logText.textContent = logLines().join('\n') + (logLines().length ? '\n' : '');
+    r.logText.scrollTop = r.logText.scrollHeight;
+  }
+}
+
+/** Copies the screen log plus a fresh snapshot from the Mac, ready to paste for troubleshooting. */
+async function copyLog() {
+  const st = store.status?.stats;
+  const c = rfb;
+  const s = samplePicture();
+  r.copyLogBtn.disabled = true;
+  r.copyLogBtn.replaceChildren(h('span.spinner.sm'), 'Gathering Mac details…');
+  let mac = '(not connected over SSH, so no Mac details)';
+  if (store.status?.ssh_connected) {
+    try {
+      mac = await invoke('screen_diagnostics');
+    } catch (e) {
+      mac = `(couldn't gather Mac details: ${e})`;
+    }
+  }
+  const dump = [
+    `MiniLink screen log, copied ${new Date().toString()}`,
+    `Mac: ${st?.name || store.status?.host || '?'} · ${st?.os || '?'} ${st?.build ? `(${st.build})` : ''} · ${st?.chip || st?.model || ''}`,
+    `Screen tab now: ${state}${c ? `, RFB ${c._rfbVersion}, auth ${c._rfbAuthScheme}, ${c._fbWidth}x${c._fbHeight}` : ''}`,
+    `Picture now: ${s ? `avg brightness ${s.avg}, brightest ${s.max}${s.transparent ? ', nothing drawn' : ''}, ${s.size}` : 'no picture'}`,
+    `Picture updates this session: ${JSON.stringify(diag?.rects || {})}`,
+    '',
+    '== Screen tab timeline',
+    ...logLines(),
+    '',
+    '== Mac snapshot',
+    mac.trim(),
+  ].join('\n');
+  try {
+    await writeText(dump);
+    toast(`Screen log copied (${dump.split('\n').length} lines). Paste it into the chat.`, 'success');
+  } catch (e) {
+    toast(`Couldn’t copy: ${e}`, 'error');
+  } finally {
+    r.copyLogBtn.disabled = false;
+    r.copyLogBtn.replaceChildren(icon('copy', 14), 'Copy log');
+  }
+}
+
+/** Creates a virtual monitor on the Mac; the displays-changed event then reconnects us to it. */
+async function addVirtualDisplay() {
+  r.blackHint.hidden = true;
+  setOverlay('loading', 'Adding a virtual display to the Mac…', 'This takes a few seconds.');
+  const s = await enableVirtualDisplay();
+  if (!s?.running) {
+    setOverlay(null);
+    r.blackHint.hidden = false;
+  }
+}
+
+/** Starts a fresh screen session, e.g. after the Mac's displays or Screen Sharing restarted. */
+function reconnectFresh() {
+  triedFormats = [];
+  if (rfb) {
+    nextFormat = prefs.format;
+    rfb.disconnect();
+  } else if (wantConnected || visible) {
+    setState('idle');
+    connect();
+  }
+}
+
+async function restartScreenSharing() {
+  setOverlay('loading', 'Restarting Screen Sharing on the Mac…');
+  slog('restarting Screen Sharing (asked from the Keys menu)');
+  try {
+    await invoke('restart_screen_sharing');
+    slog('Screen Sharing restarted and answering again');
+    toast('Screen Sharing restarted', 'success');
+  } catch (e) {
+    slog(`Screen Sharing restart failed: ${e}`);
+    toast(`Couldn’t restart Screen Sharing: ${e}`, 'error', 7000);
+  }
+  reconnectFresh();
 }
 
 async function enableAndConnect() {
@@ -294,20 +673,59 @@ export function mountScreen(el) {
   r.connectBtn = h('button.btn.sm', { onclick: () => (rfb || state === 'connecting' ? disconnect() : connect()) });
   r.canvasHost = h('div.vnc-host');
   r.overlay = h('div.vnc-overlay');
+  r.logText = h('pre.screen-log-text');
+  r.copyLogBtn = h('button.btn.sm.primary', { onclick: copyLog }, icon('copy', 14), 'Copy log');
+  r.logPanel = h('div.screen-log', { hidden: true },
+    h('div.screen-log-head',
+      h('span.screen-log-title', icon('info', 14), 'Screen log'),
+      h('span.small.muted', 'Records each step while you connect. Copy log also grabs details from the Mac.'),
+      h('div.spacer'),
+      r.copyLogBtn,
+      h('button.btn.sm.ghost', { onclick: clearLog }, 'Clear'),
+      h('button.icon-btn', { title: 'Close', onclick: () => toggleLog(false) }, icon('x', 14)),
+    ),
+    r.logText,
+  );
+  r.logBtn = h('button.btn.sm', { title: 'Show the screen log', onclick: () => toggleLog(r.logPanel.hidden) }, icon('info', 14), 'Log');
+  onLog((line) => {
+    if (line === null) {
+      r.logText.textContent = '';
+      return;
+    }
+    const nearBottom = r.logText.scrollHeight - r.logText.scrollTop - r.logText.clientHeight < 40;
+    r.logText.append(line + '\n');
+    if (nearBottom) r.logText.scrollTop = r.logText.scrollHeight;
+  });
+  listen('vnc-log', (e) => slog(`bridge: ${e.payload}`));
+
+  r.lockHint = h('div.black-hint', { hidden: true },
+    icon('shield', 18),
+    h('div',
+      h('div.black-hint-title', 'Your Mac is locked'),
+      h('div.small.muted', 'macOS doesn’t let Screen Sharing show a locked session to other viewers, so the picture stays black until it’s unlocked.'),
+    ),
+    h('div.row-gap',
+      h('button.btn.sm.primary', { onclick: unlock }, icon('shield', 14), 'Unlock with my password'),
+      h('button.btn.sm.ghost', { onclick: () => (r.lockHint.hidden = true) }, 'Dismiss'),
+    ),
+  );
+
   r.blackHint = h('div.black-hint', { hidden: true },
     icon('info', 18),
     h('div',
-      h('div.black-hint-title', 'Only seeing black?'),
-      h('div.small.muted', 'The Mac’s display may be asleep. If waking it doesn’t help, macOS may not be drawing a desktop because no monitor is attached. A cheap HDMI “dummy plug” in the Mac’s HDMI port fixes that.'),
+      h('div.black-hint-title', 'Still only seeing black'),
+      h('div.small.muted', 'MiniLink tried every picture format and the Mac keeps sending black. That usually means no monitor is plugged in. MiniLink can add a virtual monitor to the Mac (or use an HDMI dummy plug).'),
     ),
     h('div.row-gap',
-      h('button.btn.sm.primary', {
+      h('button.btn.sm.primary', { onclick: addVirtualDisplay }, icon('screen', 14), 'Add a virtual display'),
+      h('button.btn.sm', {
         onclick: async () => {
           r.blackHint.hidden = true;
           await wakeDisplay(true);
           blackCheck = setTimeout(() => checkForBlack(true), 3000);
         },
       }, icon('sun', 14), 'Wake display'),
+      h('button.btn.sm', { onclick: copyLog }, icon('copy', 14), 'Copy log'),
       h('button.btn.sm.ghost', { onclick: () => (r.blackHint.hidden = true) }, 'Dismiss'),
     ),
   );
@@ -316,6 +734,17 @@ export function mountScreen(el) {
     prefs.quality = Number(quality.value);
     savePrefs();
     if (rfb) rfb.qualityLevel = prefs.quality;
+  });
+  r.formatSelect = h('select.select', { title: 'Picture format. MiniLink switches automatically if the picture arrives black.' },
+    FORMATS.map((f) => h('option', { value: f.id, selected: f.id === prefs.format }, f.label)));
+  r.formatSelect.addEventListener('change', () => {
+    prefs.format = r.formatSelect.value;
+    savePrefs();
+    if (rfb) {
+      triedFormats = [];
+      nextFormat = prefs.format;
+      rfb.disconnect();
+    }
   });
 
   el.replaceChildren(
@@ -330,6 +759,8 @@ export function mountScreen(el) {
         h('div.tb-sep'),
         dropdown([icon('keyboard', 14), 'Keys'], [
           h('button.menu-item', { onclick: () => wakeDisplay(true) }, h('span', 'Wake display'), icon('sun', 14)),
+          h('button.menu-item', { onclick: restartScreenSharing }, h('span', 'Restart Screen Sharing'), icon('restart', 14)),
+          h('button.menu-item', { onclick: unlock }, h('span', 'Unlock with my password'), icon('shield', 14)),
           h('div.menu-sep'),
           ...combos.map((c) =>
             h('button.menu-item', { onclick: () => sendCombo(c.keys) }, h('span', c.label), h('kbd', c.hint)),
@@ -339,15 +770,21 @@ export function mountScreen(el) {
           h('button.menu-item', { onclick: () => syncClipboardToMac(true) }, icon('upload', 14), 'Send PC clipboard to Mac'),
           h('button.menu-item', { onclick: pullClipboardFromMac }, icon('download', 14), 'Copy Mac clipboard to PC'),
         ]),
+        FORMAT_FALLBACK ? h('label.quality', h('span.small.muted', 'Format'), r.formatSelect) : null,
         h('label.quality', h('span.small.muted', 'Quality'), quality),
+        r.logBtn,
         h('button.btn.sm.icon-only', { title: 'Full screen (F11)', onclick: toggleFullscreen }, icon('maximize', 14)),
       ),
     ),
-    h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint),
+    h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint, r.lockHint, r.logPanel),
   );
   setState('idle');
   setOverlay('idle', 'See and control your Mac', 'Connects to macOS Screen Sharing on your Mac mini.', [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
 
+  window.addEventListener('minilink:displays-changed', () => {
+    // Screen Sharing just restarted on the Mac; give it a moment, then start a fresh session.
+    setTimeout(reconnectFresh, 1500);
+  });
   window.addEventListener('focus', () => visible && syncClipboardToMac());
   r.canvasHost.addEventListener('mouseenter', () => syncClipboardToMac());
   window.addEventListener('keydown', (e) => {

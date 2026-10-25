@@ -163,6 +163,11 @@ form .btn.wide { margin-top: 14px; height: 40px; }
 .tog.big input:checked + .tog-track::after { transform: translateX(16px); }
 
 .range { accent-color: var(--accent); width: 90px; }
+.select {
+  height: 30px; padding: 0 8px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong); background: var(--panel-2); color: var(--text); font-size: 13px;
+}
+.select:focus { outline: none; border-color: var(--accent); }
 .quality { display: inline-flex; align-items: center; gap: 8px; }
 
 .dropdown { position: relative; }
@@ -200,6 +205,7 @@ kbd { font-size: 12px; }
 .spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.15); border-top-color: var(--accent); animation: spin 0.7s linear infinite; flex: none; }
 .spinner.sm { width: 14px; height: 14px; border-color: rgba(4, 32, 44, 0.3); border-top-color: var(--accent-ink); }
 .spinner.lg { width: 34px; height: 34px; border-width: 3px; }
+.btn:not(.primary) .spinner.sm { border-color: rgba(255, 255, 255, 0.18); border-top-color: var(--accent); }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---------- cards ---------- */
@@ -310,8 +316,25 @@ kbd { font-size: 12px; }
 .overlay-inner h2 { font-size: 17px; }
 .overlay-inner .row-gap { margin-top: 8px; }
 .overlay-ico { width: 60px; height: 60px; border-radius: 18px; background: rgba(255, 255, 255, 0.05); display: grid; place-items: center; color: var(--muted); margin-bottom: 4px; }
+.screen-log {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 45%; z-index: 7;
+  display: flex; flex-direction: column;
+  background: rgba(9, 11, 14, 0.97); border-top: 1px solid var(--border-strong);
+  box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.4);
+}
+.screen-log-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.screen-log-title { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; }
+.screen-log-title .icon { color: var(--accent); }
+.screen-log-text {
+  flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 10px 14px;
+  font: 12px/1.5 "Cascadia Mono", Consolas, monospace; color: #c9ced6;
+  white-space: pre-wrap; word-break: break-word; user-select: text;
+}
+.btn.active { border-color: var(--accent); color: var(--accent); }
+/* Hints sit above the log panel, and move up out of its way when it's open. */
+.vnc-stage.log-open .black-hint { bottom: calc(45% + 16px); }
 .black-hint {
-  position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 6;
+  position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 8;
   display: flex; align-items: center; gap: 14px; width: min(680px, calc(100% - 40px));
   padding: 14px 16px; border-radius: var(--radius);
   background: var(--panel-2); border: 1px solid var(--border-strong); box-shadow: var(--shadow);
@@ -372,6 +395,13 @@ body.fullscreen .app { grid-template-columns: 1fr; }
 .card-head + .setting-row { border-top: 0; padding-top: 0; }
 .setting-title { font-weight: 550; font-size: 13.5px; }
 .setting-detail { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.vd-card { grid-column: 1 / -1; }
+.vd-state { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.vd-controls { margin-top: 14px; }
+.vd-auto { margin-top: 14px; }
+.vd-details { margin-top: 14px; }
+.vd-details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.vd-log { max-height: 220px; overflow: auto; }
 .settings-grid .mono { margin-top: 8px; white-space: pre-wrap; word-break: break-all; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; user-select: text; }
 
 /* ---------- toast & modal ---------- */

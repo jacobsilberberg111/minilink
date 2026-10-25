@@ -122,8 +122,8 @@ export function mountTerminal(el) {
       h('div.toolbar',
         r.status,
         h('div.tb-sep'),
-        h('button.btn.sm', { title: 'Copy the selected text to this PC (Ctrl+Shift+C, or right-click a selection)', onclick: () => copySelection() }, icon('copy', 14), 'Copy'),
-        h('button.btn.sm', { title: 'Paste this PC’s clipboard into the terminal (Ctrl+Shift+V, or right-click)', onclick: pasteFromPc }, icon('clipboard', 14), 'Paste'),
+        h('button.btn.sm', { title: 'Copy the selected text to this PC (Ctrl+C with text selected, or right-click a selection)', onclick: () => copySelection() }, icon('copy', 14), 'Copy'),
+        h('button.btn.sm', { title: 'Paste this PC’s clipboard into the terminal (Ctrl+V, or right-click)', onclick: pasteFromPc }, icon('clipboard', 14), 'Paste'),
         h('div.tb-sep'),
         h('button.btn.sm', { title: 'Put this PC’s clipboard on the Mac’s clipboard, ready for ⌘V or pbpaste', onclick: pcToMac }, icon('upload', 14), 'PC → Mac'),
         h('button.btn.sm', { title: 'Bring the Mac’s clipboard (⌘C or pbcopy) to this PC', onclick: macToPc }, icon('download', 14), 'Mac → PC'),
@@ -153,14 +153,20 @@ export function mountTerminal(el) {
   term.onResize(({ cols, rows }) => {
     if (sessionId != null) invoke('term_resize', { id: sessionId, cols, rows }).catch(() => {});
   });
-  // Ctrl+Shift+C / Ctrl+Shift+V copy and paste, like Windows Terminal.
+  // Copy and paste like Windows Terminal: Ctrl+V (or Ctrl+Shift+V) pastes, Ctrl+Shift+C copies,
+  // and Ctrl+C copies when text is selected but still interrupts (^C) when nothing is.
+  // Without this, Ctrl+V reaches zsh as "insert next character literally" and garbles the paste.
   term.attachCustomKeyEventHandler((e) => {
-    if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'KeyC') {
-      copySelection(true);
+    if (e.type !== 'keydown' || !e.ctrlKey || e.altKey || e.metaKey) return true;
+    if (e.code === 'KeyV') {
+      e.preventDefault(); // stop the browser's own paste so the text isn't pasted twice
+      pasteFromPc();
       return false;
     }
-    if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'KeyV') {
-      pasteFromPc();
+    if (e.code === 'KeyC' && (e.shiftKey || term.hasSelection())) {
+      e.preventDefault();
+      copySelection(true);
+      term.clearSelection();
       return false;
     }
     return true;

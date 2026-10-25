@@ -3,6 +3,7 @@ mod icons;
 mod net;
 mod ssh;
 mod stats;
+mod vdisplay;
 mod vnc;
 
 use config::Config;
@@ -264,8 +265,10 @@ async fn monitor(app: AppHandle) {
         if s.configured {
             let addr = net::resolve(&cfg.host, cfg.ssh_port, cfg.last_ip.as_deref()).await;
             if let Some(a) = addr {
-                let (ssh_open, vnc_open) =
-                    tokio::join!(net::port_open(a.ip(), cfg.ssh_port), net::port_open(a.ip(), cfg.vnc_port));
+                let check_vnc = async {
+                    vnc::active_sessions() > 0 || net::port_open(a.ip(), cfg.vnc_port).await
+                };
+                let (ssh_open, vnc_open) = tokio::join!(net::port_open(a.ip(), cfg.ssh_port), check_vnc);
                 s.ssh_port_open = ssh_open;
                 s.vnc_port_open = vnc_open;
                 if ssh_open || vnc_open {
@@ -601,6 +604,19 @@ async fn power(st: State<'_, AppState>, action: String) -> CmdResult<()> {
 #[tauri::command]
 async fn wake_display(st: State<'_, AppState>) -> CmdResult<()> {
     let conn = st.conn().await?;
+    // A wake-up sent from the SSH session doesn't reach the display on recent macOS, so send it
+    // from inside the user's login session (launchctl asuser needs sudo). Fall back to the plain one.
+    if let Ok(password) = st.password() {
+        if let Ok(out) = conn.exec_timeout("id -u", None, 5).await {
+            let uid = out.stdout_str().trim().to_string();
+            if !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()) {
+                let cmd = format!("launchctl asuser {uid} /usr/bin/caffeinate -u -t 3");
+                if matches!(conn.sudo(&cmd, &password, 10).await, Ok(o) if o.code == Some(0)) {
+                    return Ok(());
+                }
+            }
+        }
+    }
     conn.exec_timeout("caffeinate -u -t 2", None, 6).await.map_err(err)?;
     Ok(())
 }
@@ -648,6 +664,118 @@ async fn enable_screen_sharing(st: State<'_, AppState>) -> CmdResult<()> {
         }
     }
     Err("macOS didn't start Screen Sharing. Turn it on in System Settings → General → Sharing on the Mac.".into())
+}
+
+#[tauri::command]
+async fn vdisplay_status(st: State<'_, AppState>) -> CmdResult<vdisplay::Status> {
+    let conn = st.conn().await?;
+    vdisplay::status(&conn).await.map_err(err)
+}
+
+/// Gives a Mac with no monitor a virtual display, so Screen Sharing has a desktop to show.
+#[tauri::command]
+async fn vdisplay_enable(st: State<'_, AppState>, width: u32, height: u32) -> CmdResult<vdisplay::Status> {
+    if !(640..=7680).contains(&width) || !(480..=4320).contains(&height) {
+        return Err("That resolution isn't supported".into());
+    }
+    let conn = st.conn().await?;
+    let password = st.password()?;
+    let status = vdisplay::enable(&conn, &password, width, height).await.map_err(|e| format!("{e:#}"))?;
+    if status.running && !status.log.contains("ERROR") {
+        // Screen Sharing keeps capturing the display it started with, so restart it to pick up
+        // the new main display.
+        let _ = restart_screen_sharing_inner(&st, &conn, &password).await;
+    }
+    Ok(status)
+}
+
+async fn restart_screen_sharing_inner(st: &AppState, conn: &SshConn, password: &str) -> CmdResult<()> {
+    conn.sudo("launchctl kickstart -k system/com.apple.screensharing", password, 20)
+        .await
+        .map_err(err)?;
+    let port = st.cfg().vnc_port;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if let Some(a) = st.target(port) {
+            if net::port_open(a.ip(), a.port()).await {
+                return Ok(());
+            }
+        }
+    }
+    Err("Screen Sharing didn't come back after restarting".into())
+}
+
+/// Runs on the Mac to explain a black or flickering screen: displays, lock state, power,
+/// Screen Sharing's state and recent log, and MiniLink's virtual display. Read-only; no sudo.
+const SCREEN_DIAGNOSTICS: &str = r#"
+export LC_ALL=C
+section() { printf '\n== %s\n' "$1"; }
+section "macOS"; sw_vers 2>/dev/null | tr '\n' ' '; echo; sysctl -n hw.model
+section "displays"; system_profiler SPDisplaysDataType 2>/dev/null | sed -n '/Displays:/,$p'
+section "console user and lock state"
+echo "console user: $(stat -f%Su /dev/console 2>/dev/null)"
+ioreg -n Root -d1 2>/dev/null | grep -o '"CGSSessionScreenIsLocked"=[A-Za-z]*' || echo "screen locked: no lock flag reported"
+ioreg -n Root -d1 2>/dev/null | grep -o '"kCGSSessionOnConsoleKey"=[A-Za-z]*' | head -3
+section "power"; pmset -g 2>/dev/null | grep -E '^ *(sleep|displaysleep|disksleep|womp|autorestart)'
+section "display-related power assertions"; pmset -g assertions 2>/dev/null | grep -iE 'display|useractive|PreventUserIdle' | head -15
+section "Screen Sharing service"
+launchctl print system/com.apple.screensharing 2>/dev/null | grep -E '^\s*(state|pid|last exit code|runs) ' || echo "launchctl print not allowed without sudo"
+pgrep -fl -i screensharing 2>/dev/null || echo "no screensharing processes found"
+section "Screen Sharing log, last 5 minutes (connection bookkeeping filtered out)"
+log show --last 5m --style compact --predicate 'process CONTAINS[c] "screensharing" OR subsystem CONTAINS[c] "screensharing"' 2>/dev/null \
+  | grep -viE 'gViewerConnections|slot used|closing (index|connection)|going to close|go into read call|reached eof|errno (0|54)|read error|set viewer index|new TCP viewer|WriteServerProtocolVersion|accept new screen sharing|MVS_FreeInfo|unlocked mutexes|fileCopyInfo|viewer->mode|acceleration flag|internal pipe|gMaxViewerConnection|signal select loop|keyboard input source|secure text|keyboardInputSourceFlags|SendKeyboardSourceInfoToDaemon' \
+  | tail -n 80
+section "MiniLink virtual display job"
+launchctl print "gui/$(id -u)/app.minilink.virtualdisplay" 2>/dev/null | grep -E '^\s*(state|pid|last exit code|runs) ' || echo "not loaded"
+section "MiniLink virtual display log"
+tail -n 30 "$HOME/Library/Logs/MiniLink/virtual-display.log" 2>/dev/null || echo "no log"
+"#;
+
+#[tauri::command]
+async fn screen_diagnostics(st: State<'_, AppState>) -> CmdResult<String> {
+    let conn = st.conn().await?;
+    let out = conn
+        .exec_timeout(&format!("/bin/sh -c {}", shell_quote(SCREEN_DIAGNOSTICS)), None, 45)
+        .await
+        .map_err(err)?;
+    let mut text = out.stdout_str();
+    let errs = out.stderr_str();
+    if !errs.trim().is_empty() {
+        text.push_str("\n== errors\n");
+        text.push_str(errs.trim());
+    }
+    Ok(text)
+}
+
+/// Whether the Mac's login session is locked (showing the lock screen). Screen Sharing can't
+/// capture a locked session for other viewers, so the Screen tab offers to unlock it.
+#[tauri::command]
+async fn screen_locked(st: State<'_, AppState>) -> CmdResult<bool> {
+    let conn = st.conn().await?;
+    let out = conn
+        .exec_timeout("ioreg -n Root -d1 | grep -c '\"CGSSessionScreenIsLocked\"=Yes'", None, 10)
+        .await
+        .map_err(err)?;
+    Ok(out.stdout_str().trim().parse::<u32>().unwrap_or(0) > 0)
+}
+
+/// Restarts macOS's Screen Sharing service, e.g. after the displays change.
+#[tauri::command]
+async fn restart_screen_sharing(st: State<'_, AppState>) -> CmdResult<()> {
+    let conn = st.conn().await?;
+    let password = st.password()?;
+    restart_screen_sharing_inner(&st, &conn, &password).await
+}
+
+#[tauri::command]
+async fn vdisplay_disable(st: State<'_, AppState>) -> CmdResult<vdisplay::Status> {
+    let conn = st.conn().await?;
+    let status = vdisplay::disable(&conn).await.map_err(err)?;
+    // Like turning it on: Screen Sharing keeps the display it started with, so restart it.
+    if let Ok(password) = st.password() {
+        let _ = restart_screen_sharing_inner(&st, &conn, &password).await;
+    }
+    Ok(status)
 }
 
 #[derive(Serialize)]
@@ -958,7 +1086,11 @@ pub fn run() {
                 let port = st.cfg().vnc_port;
                 st.target(port)
             });
-            let bridge = tauri::async_runtime::block_on(vnc::start(target))?;
+            let log_handle = app.handle().clone();
+            let bridge_log: vnc::LogFn = Arc::new(move |line: String| {
+                let _ = log_handle.emit("vnc-log", line);
+            });
+            let bridge = tauri::async_runtime::block_on(vnc::start(target, bridge_log))?;
             *app.state::<AppState>().bridge.lock().unwrap() = Some((bridge.port, bridge.token));
 
             let open = MenuItem::with_id(app, "open", "Open MiniLink", true, None::<&str>)?;
@@ -1038,6 +1170,12 @@ pub fn run() {
             wake_display,
             make_always_on,
             enable_screen_sharing,
+            vdisplay_status,
+            vdisplay_enable,
+            vdisplay_disable,
+            restart_screen_sharing,
+            screen_diagnostics,
+            screen_locked,
             run_command,
             term_open,
             term_write,
