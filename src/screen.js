@@ -4,11 +4,17 @@ import { invoke, listen, store, subscribe } from './store.js';
 import { readText, writeText, macToPc } from './clipboard.js';
 import { enableVirtualDisplay, ensureVirtualDisplay } from './vdisplay.js';
 import { slog, logLines, clearLog, onLog } from './screenlog.js';
+import { TurboViewer, QUALITIES, CLOSE_UNREACHABLE } from './turbo.js';
 
 // X11 keysyms. macOS Screen Sharing treats Super as the Command key.
 const XK = {
   Control_L: 0xffe3, Control_R: 0xffe4, Super_L: 0xffeb, Super_R: 0xffec, Alt_L: 0xffe9, Shift_L: 0xffe1,
   space: 0x20, Tab: 0xff09, Escape: 0xff1b, q: 0x71, w: 0x77, h: 0x68, n: 0x6e, '3': 0x33, '4': 0x34, '5': 0x35, F3: 0xffc0,
+};
+// The same keys as KeyboardEvent.code values, which is what Turbo takes.
+const CODE = {
+  Control_L: 'ControlLeft', Super_L: 'MetaLeft', Alt_L: 'AltLeft', Shift_L: 'ShiftLeft', space: 'Space', Tab: 'Tab',
+  Escape: 'Escape', q: 'KeyQ', w: 'KeyW', h: 'KeyH', '4': 'Digit4', F3: 'F3',
 };
 
 // RFB encoding numbers (from noVNC's core/encodings.js, which the package doesn't export).
@@ -39,7 +45,7 @@ const FORMATS = [
 const FORMAT_FALLBACK = false;
 
 const PREFS_KEY = 'minilink.screen';
-const prefs = Object.assign({ scale: true, ctrlAsCmd: true, quality: 6, syncClipboard: true, format: 'auto' }, safeLoad());
+const prefs = Object.assign({ scale: true, ctrlAsCmd: true, quality: 6, syncClipboard: true, format: 'auto', turbo: false, turboQuality: 'balanced' }, safeLoad());
 
 function safeLoad() {
   try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); } catch { return {}; }
@@ -50,6 +56,8 @@ function savePrefs() {
 
 let r = {};
 let rfb = null;
+// The Turbo viewer, when the screen is shown through MiniLink Turbo instead of Screen Sharing.
+let turbo = null;
 let state = 'idle'; // idle | connecting | connected | error
 let lastClipSent = null;
 let lastClipFromMac = null;
@@ -78,6 +86,10 @@ const combos = [
 ];
 
 function sendCombo(keys) {
+  if (turbo) {
+    turbo.sendCombo(keys.map((k) => CODE[k]));
+    return;
+  }
   if (!rfb) return;
   const syms = keys.map((k) => XK[k]);
   for (const s of syms) rfb.sendKey(s, null, true);
@@ -128,7 +140,11 @@ function setState(s) {
 
 /** Connects to the Mac's screen. `fmt` is only passed when stepping down to a simpler format. */
 export async function connect(fmt) {
-  if (rfb || state === 'connecting') return;
+  if (rfb || turbo || state === 'connecting') return;
+  if (prefs.turbo) {
+    connectTurbo();
+    return;
+  }
   const fallback = typeof fmt === 'string';
   format = !FORMAT_FALLBACK ? 'auto' : fallback ? fmt : prefs.format;
   if (!fallback) triedFormats = [];
@@ -255,6 +271,178 @@ export async function connect(fmt) {
   });
 }
 
+// ---------- Turbo ----------
+
+function turboQuality() {
+  return QUALITIES.find((q) => q.id === prefs.turboQuality) || QUALITIES[1];
+}
+
+/** Switches back to Screen Sharing, e.g. to approve Turbo's permissions on the Mac's screen. */
+function useScreenSharing() {
+  prefs.turbo = false;
+  savePrefs();
+  r.turboInput.checked = false;
+  updateModeUI();
+  reconnectFresh();
+}
+
+const useScreenSharingBtn = (label = 'Use Screen Sharing instead') => h('button.btn', { onclick: useScreenSharing }, label);
+
+async function connectTurbo() {
+  wantConnected = true;
+  setState('connecting');
+  slog(`── connecting with Turbo (Mac ${store.status?.online ? 'online' : 'offline'}, SSH ${store.status?.ssh_connected ? 'connected' : 'not connected'})`);
+  if (!store.status?.ssh_connected) {
+    setState('error');
+    setOverlay('error', 'Turbo needs Remote Login', 'MiniLink reaches Turbo over SSH. Connect from the Overview tab first.', [
+      h('button.btn.primary', { onclick: () => { setState('idle'); connect(); } }, icon('refresh', 14), 'Try again'),
+      useScreenSharingBtn(),
+    ]);
+    return;
+  }
+  setOverlay('loading', 'Checking Turbo on the Mac…');
+  let s;
+  try {
+    s = await invoke('turbo_status');
+  } catch (e) {
+    slog(`couldn't check Turbo: ${e}`);
+    setState('error');
+    setOverlay('error', 'Couldn’t check Turbo on the Mac', String(e), [useScreenSharingBtn()]);
+    return;
+  }
+  slog(`turbo helper: ${s.installed ? 'installed' : 'not installed'}${s.installed && !s.up_to_date ? ' (older version)' : ''}, ${s.running ? 'running' : 'not running'}`);
+  if (!s.installed) {
+    setState('error');
+    setOverlay('screen', 'Set up Turbo on your Mac',
+      'Turbo streams the Mac’s screen as hardware-encoded video, much smoother than Screen Sharing. MiniLink builds a small helper app on the Mac (about 30 seconds), then macOS asks you to let it record the screen and control the mouse.',
+      [
+        h('button.btn.primary', { onclick: async () => { if (await installTurbo()) openTurbo(); } }, icon('zap', 14), 'Set up Turbo'),
+        useScreenSharingBtn(),
+      ]);
+    return;
+  }
+  if (!s.up_to_date || !s.running) {
+    if (!(await installTurbo(s.up_to_date ? 'Starting Turbo on the Mac…' : 'Updating Turbo on the Mac…'))) return;
+  }
+  openTurbo();
+}
+
+/** Builds (if needed) and starts the helper on the Mac. Resolves true when it's running. */
+async function installTurbo(message = 'Building Turbo on the Mac…') {
+  wantConnected = true;
+  setState('connecting');
+  setOverlay('loading', message, 'The first time takes about 30 seconds.');
+  slog(message);
+  try {
+    const s = await invoke('turbo_install');
+    for (const line of s.log.split('\n').filter(Boolean).slice(-4)) slog(`  mac: ${line}`);
+    if (!s.running) throw new Error('the helper didn’t stay running; see the log');
+    return true;
+  } catch (e) {
+    slog(`Turbo setup failed: ${e}`);
+    setState('error');
+    setOverlay('error', 'Couldn’t set up Turbo', String(e), [
+      h('button.btn.primary', { onclick: () => { setState('idle'); connect(); } }, icon('refresh', 14), 'Try again'),
+      useScreenSharingBtn(),
+    ]);
+    return false;
+  }
+}
+
+function showTurboPermission() {
+  setOverlay('error', 'Let Turbo see the screen',
+    'On the Mac, open System Settings → Privacy & Security → Screen & System Audio Recording and turn on MiniLink Turbo. macOS may already be asking. Then press Restart Turbo.',
+    [
+      h('button.btn.primary', { onclick: restartTurbo }, icon('restart', 14), 'Restart Turbo'),
+      useScreenSharingBtn('Approve it through Screen Sharing'),
+    ]);
+}
+
+async function restartTurbo() {
+  turbo?.disconnect();
+  turbo = null;
+  wantConnected = true;
+  setState('connecting');
+  setOverlay('loading', 'Restarting Turbo on the Mac…');
+  slog('restarting the Turbo helper');
+  try {
+    await invoke('turbo_restart');
+  } catch (e) {
+    slog(`Turbo restart failed: ${e}`);
+    toast(`Couldn’t restart Turbo: ${e}`, 'error', 7000);
+  }
+  setState('idle');
+  connect();
+}
+
+async function openTurbo() {
+  setOverlay('loading', 'Connecting to Turbo…');
+  let url;
+  try {
+    url = await invoke('turbo_url');
+  } catch (e) {
+    setState('error');
+    setOverlay('error', 'Couldn’t open Turbo', String(e));
+    return;
+  }
+  const v = new TurboViewer(r.canvasHost, { ctrlAsCmd: () => prefs.ctrlAsCmd, scale: prefs.scale, quality: turboQuality(), log: slog });
+  turbo = v;
+  v.addEventListener('hello', (e) => {
+    const m = e.detail;
+    slog(`turbo: helper ${m.version}, Screen Recording ${m.screen ? 'allowed' : 'NOT allowed'}, Accessibility ${m.input ? 'allowed' : 'NOT allowed'}${m.width ? `, capturing ${m.width}x${m.height}` : ''}`);
+    if (!m.screen) showTurboPermission();
+    r.inputHint.hidden = m.input !== false || !m.screen;
+  });
+  v.addEventListener('status', (e) => {
+    slog(`turbo: ${e.detail.message}`);
+    if (e.detail.code === 'screen-permission') showTurboPermission();
+    else toast(e.detail.message, 'error', 7000);
+  });
+  v.addEventListener('picture', () => {
+    setState('connected');
+    setOverlay(null);
+    v.focus();
+    syncClipboardToMac();
+  });
+  v.addEventListener('stats', (e) => {
+    const st = e.detail;
+    r.turboStats.textContent = `${st.fps} fps · ${st.mbps.toFixed(1)} Mbps`;
+    r.turboStats.title = `${st.width}×${st.height}, decoding takes ${st.decodeMs.toFixed(1)} ms per frame`;
+  });
+  v.addEventListener('close', (e) => {
+    const { code, reason } = e.detail;
+    slog(`turbo: stream closed (code ${code}${reason ? `, ${reason}` : ''})`);
+    v.disconnect();
+    if (turbo === v) turbo = null;
+    r.turboStats.textContent = '';
+    r.inputHint.hidden = true;
+    if (!wantConnected) {
+      setState('idle');
+      setOverlay('idle', 'Screen disconnected', null, [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
+      return;
+    }
+    setState('error');
+    if (code === CLOSE_UNREACHABLE) {
+      setOverlay('error', 'Turbo isn’t answering on the Mac', reason || null, [
+        h('button.btn.primary', { onclick: restartTurbo }, icon('restart', 14), 'Restart Turbo'),
+        useScreenSharingBtn(),
+      ]);
+    } else {
+      setOverlay('error', 'Lost the Turbo stream', 'This happens when the Mac restarts, sleeps, or the network drops.', [
+        h('button.btn.primary', { onclick: () => { setState('idle'); connect(); } }, icon('refresh', 14), 'Reconnect'),
+      ]);
+    }
+  });
+  v.connect(url);
+}
+
+/** Shows the toolbar controls for the current mode. */
+function updateModeUI() {
+  r.vncQuality.hidden = prefs.turbo;
+  r.turboQuality.hidden = !prefs.turbo;
+  r.turboStats.hidden = !prefs.turbo;
+}
+
 async function wakeDisplay(announce = false) {
   if (!store.status?.ssh_connected) {
     if (announce) toast('Waking the display needs Remote Login. Try moving the mouse over the screen instead.', 'info');
@@ -364,6 +552,10 @@ async function typeText(text) {
  * so the password never lands in some other app.
  */
 async function unlock() {
+  if (turbo) {
+    toast('Unlocking types through Screen Sharing. Switch Turbo off, unlock, then switch it back on.', 'info', 7000);
+    return;
+  }
   if (!rfb) return;
   if (!macPassword) {
     toast('MiniLink doesn’t have your Mac password. Type it into the screen yourself.', 'info');
@@ -588,7 +780,12 @@ async function addVirtualDisplay() {
 /** Starts a fresh screen session, e.g. after the Mac's displays or Screen Sharing restarted. */
 function reconnectFresh() {
   triedFormats = [];
-  if (rfb) {
+  if (turbo) {
+    turbo.disconnect();
+    turbo = null;
+    setState('idle');
+    connect();
+  } else if (rfb) {
     nextFormat = prefs.format;
     rfb.disconnect();
   } else if (wantConnected || visible) {
@@ -625,6 +822,14 @@ async function enableAndConnect() {
 
 export function disconnect() {
   wantConnected = false;
+  if (turbo) {
+    turbo.disconnect();
+    turbo = null;
+    r.turboStats.textContent = '';
+    r.inputHint.hidden = true;
+    setState('idle');
+    setOverlay('idle', 'Screen disconnected', null, [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
+  }
   if (rfb) {
     try { rfb.disconnect(); } catch { /* already closed */ }
   }
@@ -645,7 +850,7 @@ function installKeyRemap(client) {
 
 /** Pushes the PC clipboard to the Mac (over SSH when possible for full Unicode, else over VNC). */
 async function syncClipboardToMac(force = false) {
-  if (!rfb || (!prefs.syncClipboard && !force)) return;
+  if ((!rfb && !turbo) || (!prefs.syncClipboard && !force)) return;
   let text;
   try { text = await readText(); } catch { return; }
   if (!text || (!force && text === lastClipSent)) return;
@@ -654,7 +859,7 @@ async function syncClipboardToMac(force = false) {
   if (store.status?.ssh_connected) {
     try { await invoke('clipboard_to_mac', { text }); } catch { rfb?.clipboardPasteFrom(text); }
   } else {
-    rfb.clipboardPasteFrom(text);
+    rfb?.clipboardPasteFrom(text);
   }
   if (force) toast('PC clipboard copied to the Mac. Press ⌘V there to paste.', 'success');
 }
@@ -670,7 +875,7 @@ async function pullClipboardFromMac() {
 export function mountScreen(el) {
   r.root = el;
   r.title = h('h1', 'Screen');
-  r.connectBtn = h('button.btn.sm', { onclick: () => (rfb || state === 'connecting' ? disconnect() : connect()) });
+  r.connectBtn = h('button.btn.sm', { onclick: () => (rfb || turbo || state === 'connecting' ? disconnect() : connect()) });
   r.canvasHost = h('div.vnc-host');
   r.overlay = h('div.vnc-overlay');
   r.logText = h('pre.screen-log-text');
@@ -710,6 +915,18 @@ export function mountScreen(el) {
     ),
   );
 
+  r.inputHint = h('div.black-hint', { hidden: true },
+    icon('keyboard', 18),
+    h('div',
+      h('div.black-hint-title', 'Mouse and keyboard need one more permission'),
+      h('div.small.muted', 'On the Mac, open System Settings → Privacy & Security → Accessibility and turn on MiniLink Turbo, then restart Turbo.'),
+    ),
+    h('div.row-gap',
+      h('button.btn.sm.primary', { onclick: restartTurbo }, icon('restart', 14), 'Restart Turbo'),
+      h('button.btn.sm.ghost', { onclick: () => (r.inputHint.hidden = true) }, 'Dismiss'),
+    ),
+  );
+
   r.blackHint = h('div.black-hint', { hidden: true },
     icon('info', 18),
     h('div',
@@ -735,6 +952,23 @@ export function mountScreen(el) {
     savePrefs();
     if (rfb) rfb.qualityLevel = prefs.quality;
   });
+  r.vncQuality = h('label.quality', h('span.small.muted', 'Quality'), quality);
+  const turboSelect = h('select.select', { title: 'Turbo picture quality and frame rate' },
+    QUALITIES.map((q) => h('option', { value: q.id, selected: q.id === turboQuality().id }, `${q.label} · ${q.fps} fps`)));
+  turboSelect.addEventListener('change', () => {
+    prefs.turboQuality = turboSelect.value;
+    savePrefs();
+    turbo?.applyQuality(turboQuality());
+  });
+  r.turboQuality = h('label.quality', h('span.small.muted', 'Quality'), turboSelect);
+  r.turboStats = h('span.small.muted.turbo-stats');
+  const turboToggle = toggle('Turbo', 'turbo', () => {
+    updateModeUI();
+    if (rfb || turbo || wantConnected) reconnectFresh();
+  });
+  turboToggle.title = 'Stream the screen with MiniLink Turbo (hardware video) instead of macOS Screen Sharing';
+  r.turboInput = turboToggle.querySelector('input');
+
   r.formatSelect = h('select.select', { title: 'Picture format. MiniLink switches automatically if the picture arrives black.' },
     FORMATS.map((f) => h('option', { value: f.id, selected: f.id === prefs.format }, f.label)));
   r.formatSelect.addEventListener('change', () => {
@@ -753,13 +987,15 @@ export function mountScreen(el) {
       h('div.toolbar',
         r.connectBtn,
         h('div.tb-sep'),
-        toggle('Fit to window', 'scale', (v) => { if (rfb) { rfb.scaleViewport = v; rfb.clipViewport = !v; } }),
+        turboToggle,
+        toggle('Fit to window', 'scale', (v) => { if (rfb) { rfb.scaleViewport = v; rfb.clipViewport = !v; } turbo?.setScale(v); }),
         toggle('Ctrl = ⌘', 'ctrlAsCmd'),
         toggle('Sync clipboard', 'syncClipboard'),
         h('div.tb-sep'),
         dropdown([icon('keyboard', 14), 'Keys'], [
           h('button.menu-item', { onclick: () => wakeDisplay(true) }, h('span', 'Wake display'), icon('sun', 14)),
           h('button.menu-item', { onclick: restartScreenSharing }, h('span', 'Restart Screen Sharing'), icon('restart', 14)),
+          h('button.menu-item', { onclick: restartTurbo }, h('span', 'Restart Turbo'), icon('zap', 14)),
           h('button.menu-item', { onclick: unlock }, h('span', 'Unlock with my password'), icon('shield', 14)),
           h('div.menu-sep'),
           ...combos.map((c) =>
@@ -771,19 +1007,23 @@ export function mountScreen(el) {
           h('button.menu-item', { onclick: pullClipboardFromMac }, icon('download', 14), 'Copy Mac clipboard to PC'),
         ]),
         FORMAT_FALLBACK ? h('label.quality', h('span.small.muted', 'Format'), r.formatSelect) : null,
-        h('label.quality', h('span.small.muted', 'Quality'), quality),
+        r.vncQuality,
+        r.turboQuality,
+        r.turboStats,
         r.logBtn,
         h('button.btn.sm.icon-only', { title: 'Full screen (F11)', onclick: toggleFullscreen }, icon('maximize', 14)),
       ),
     ),
-    h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint, r.lockHint, r.logPanel),
+    h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint, r.lockHint, r.inputHint, r.logPanel),
   );
+  updateModeUI();
   setState('idle');
-  setOverlay('idle', 'See and control your Mac', 'Connects to macOS Screen Sharing on your Mac mini.', [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
+  setOverlay('idle', 'See and control your Mac', prefs.turbo ? 'Streams your Mac mini’s screen with MiniLink Turbo.' : 'Connects to macOS Screen Sharing on your Mac mini.', [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
 
   window.addEventListener('minilink:displays-changed', () => {
     // Screen Sharing just restarted on the Mac; give it a moment, then start a fresh session.
-    setTimeout(reconnectFresh, 1500);
+    // (Turbo follows display changes by itself.)
+    if (!turbo) setTimeout(reconnectFresh, 1500);
   });
   window.addEventListener('focus', () => visible && syncClipboardToMac());
   r.canvasHost.addEventListener('mouseenter', () => syncClipboardToMac());
@@ -797,7 +1037,7 @@ export function mountScreen(el) {
   // Reconnect automatically when the Mac comes back after a restart.
   let wasOnline = null;
   subscribe((s) => {
-    if (wasOnline === false && s.online && visible && wantConnected && !rfb) setTimeout(connect, 4000);
+    if (wasOnline === false && s.online && visible && wantConnected && !rfb && !turbo) setTimeout(connect, 4000);
     wasOnline = s.online;
   });
 }
@@ -808,13 +1048,13 @@ async function toggleFullscreen() {
   const fs = await w.isFullscreen();
   await w.setFullscreen(!fs);
   document.body.classList.toggle('fullscreen', !fs);
-  setTimeout(() => rfb?.focus(), 100);
+  setTimeout(() => (turbo || rfb)?.focus(), 100);
 }
 
 export function showScreen() {
   visible = true;
-  if (!rfb && state === 'idle' && store.status?.online) connect();
-  else rfb?.focus();
+  if (!rfb && !turbo && state === 'idle' && store.status?.online) connect();
+  else (turbo || rfb)?.focus();
 }
 
 export function hideScreen() {

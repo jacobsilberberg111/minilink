@@ -39,10 +39,10 @@ Tips for a Mac with no screen:
 | Tab | |
 | --- | --- |
 | Overview | Online status, uptime, CPU / memory / storage / network with history, busiest processes, an always-on health checklist with one-click fixes, power menu (display off, sleep, restart, shut down), Wake-on-LAN |
-| Screen | macOS Screen Sharing in the window. Fit-to-window, Ctrl acts as ⌘ (toggle), shortcut menu (Spotlight, ⌘Tab, Force Quit…), clipboard sync both ways, quality slider, full screen (F11) |
+| Screen | macOS Screen Sharing in the window, or MiniLink Turbo (below) for smooth 60 fps. Fit-to-window, Ctrl acts as ⌘ (toggle), shortcut menu (Spotlight, ⌘Tab, Force Quit…), clipboard sync both ways, quality, full screen (F11) |
 | Terminal | A real shell on the Mac. Ctrl+Shift+C / Ctrl+Shift+V copy and paste |
 | Files | Browse the Mac, upload (button or drag and drop), download, rename, new folder, move to Trash |
-| Settings | Start with Windows, keep running in the tray, notifications, saved login, forget this Mac, virtual display |
+| Settings | Start with Windows, keep running in the tray, notifications, saved login, forget this Mac, Turbo, virtual display |
 
 ### No monitor? Black screen
 
@@ -57,6 +57,29 @@ included, see black. Two fixes:
   private `CGVirtualDisplay` API, the one BetterDisplay and DeskPad use, and makes it the main display. It runs only
   while you're logged in, so pair it with automatic login. Its log is at
   `~/Library/Logs/MiniLink/virtual-display.log`. Turn it off from the same card to remove it.
+
+### Turbo: a fast screen
+
+Screen Sharing gives non-Apple viewers only its old picture formats, so it tops out around 20 fps over Wi-Fi.
+Turbo works the way Parsec and RustDesk do: a small helper app on the Mac (`mac/turbo/main.swift`) captures the
+screen with ScreenCaptureKit, encodes it as hardware H.264 in low-latency mode, and applies the mouse and keyboard
+input MiniLink sends back. MiniLink decodes the video with WebCodecs (hardware decoding on the PC).
+
+- Turn on the **Turbo** toggle in the Screen tab. The first time, MiniLink builds the helper on the Mac with
+  Apple's Command Line Tools (about 30 seconds), installs it as `~/Applications/MiniLink Turbo.app`, and runs it
+  with a LaunchAgent (`~/Library/LaunchAgents/app.minilink.turbo.plist`) while you're logged in.
+- macOS then asks to let **MiniLink Turbo** record the screen. Approve it in System Settings → Privacy & Security →
+  Screen & System Audio Recording, and turn it on under Accessibility too (for the mouse and keyboard). Switch Turbo
+  off for a moment to do this through Screen Sharing, then press *Restart Turbo*.
+- The helper listens only on the Mac's 127.0.0.1:47800. MiniLink reaches it through its SSH connection, so the
+  stream is encrypted and needs your login. It's signed with the hardened runtime, so nothing can inject into it
+  to borrow its permissions.
+- Flow control: the Mac keeps at most four frames unacknowledged and otherwise skips to the newest picture, so a slow
+  link lowers the frame rate instead of adding delay. A still screen is re-sent twice to sharpen it.
+- Quality presets: Data saver (30 fps, 4 Mbps, 1280 wide), Balanced (60 fps, 12 Mbps), Sharpest (60 fps, 30 Mbps).
+  A still desktop uses almost nothing; the bitrate is a ceiling for busy moments.
+- A MiniLink update that changes the helper rebuilds it, and macOS asks for both permissions again. Settings →
+  MiniLink Turbo shows its state and log, and removes it.
 
 Security notes: the password is stored in Windows Credential Manager (only if you tick "Remember"). The Mac's SSH
 host key is pinned on first connect and you're warned if it changes. The screen bridge listens only on 127.0.0.1
@@ -79,6 +102,8 @@ Layout:
 - `src-tauri/src/ssh.rs`: SSH connect/auth, exec, sudo, shell, SFTP
 - `src-tauri/src/stats.rs`: the stats script that runs on the Mac, and its parser
 - `src-tauri/src/vnc.rs`: WebSocket ↔ TCP bridge for noVNC
+- `src-tauri/src/turbo.rs`: builds and controls the Turbo helper on the Mac, and its WebSocket ↔ SSH-tunnel bridge
+- `mac/turbo/main.swift`: the Turbo helper (capture, encoder, input); its header documents the wire format
 - `src-tauri/src/net.rs`: name resolution, port probes, Wake-on-LAN, Bonjour discovery
 - `src/`: the UI (one module per tab)
 - `mac/setup-mac.sh`: optional Mac-side setup script

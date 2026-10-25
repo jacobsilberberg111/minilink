@@ -1,0 +1,514 @@
+//! MiniLink Turbo: a fast screen stream that replaces Apple's Screen Sharing for MiniLink.
+//!
+//! A small helper app (mac/turbo/main.swift) is built on the Mac with Apple's command-line tools,
+//! installed as `~/Applications/MiniLink Turbo.app` and run by a LaunchAgent in the login session.
+//! It captures the screen with ScreenCaptureKit, encodes hardware H.264 and listens on the Mac's
+//! 127.0.0.1:47800. MiniLink reaches it through an SSH tunnel and hands each message to the window
+//! over a local WebSocket, where WebCodecs decodes the video.
+
+use crate::ssh::{shell_quote, SshConn};
+use anyhow::{bail, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
+
+const LABEL: &str = "app.minilink.turbo";
+const PORT: u32 = 47800;
+const SOURCE: &str = include_str!("../../mac/turbo/main.swift");
+const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>app.minilink.turbo</string>
+  <key>CFBundleName</key><string>MiniLink Turbo</string>
+  <key>CFBundleDisplayName</key><string>MiniLink Turbo</string>
+  <key>CFBundleExecutable</key><string>MiniLinkTurbo</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+"#;
+
+/// Builds, signs and swaps in the helper on the Mac; `{name}` placeholders are filled in by `build`.
+/// It's signed ad hoc with the hardened runtime, so nothing can be injected into it to borrow its
+/// permissions.
+const BUILD_SCRIPT: &str = r#"set -e
+cd {src}
+xcode-select -p >/dev/null 2>&1 || { echo NO_TOOLS; exit 3; }
+swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos13.0" -o MiniLinkTurbo.build main.swift
+rm -rf {new}
+mkdir -p {new}/Contents/MacOS {new}/Contents/Resources
+mv MiniLinkTurbo.build {new}/Contents/MacOS/MiniLinkTurbo
+cp Info.plist {new}/Contents/Info.plist
+codesign --force --sign - --options runtime --identifier {label} {new}
+echo {hash} > {new}/Contents/Resources/source.sha256
+launchctl bootout {target} 2>/dev/null || true
+rm -rf {app}
+mv {new} {app}
+echo BUILT"#;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    pub installed: bool,
+    pub running: bool,
+    /// Whether the helper on the Mac was built from the source bundled in this MiniLink.
+    pub up_to_date: bool,
+    /// Whether Apple's command-line tools (needed to build the helper) are installed.
+    pub tools: bool,
+    /// Permissions the helper reported when it last started, if known.
+    pub screen: Option<bool>,
+    pub input: Option<bool>,
+    /// Last lines of the helper's log, newest last.
+    pub log: String,
+}
+
+struct Paths {
+    uid: String,
+    src: String,
+    app: String,
+    plist: String,
+    log: String,
+}
+
+impl Paths {
+    fn target(&self) -> String {
+        format!("gui/{}/{LABEL}", self.uid)
+    }
+    fn binary(&self) -> String {
+        format!("{}/Contents/MacOS/MiniLinkTurbo", self.app)
+    }
+    fn hash_file(&self) -> String {
+        format!("{}/Contents/Resources/source.sha256", self.app)
+    }
+}
+
+async fn paths(conn: &SshConn) -> Result<Paths> {
+    let out = conn.exec_timeout("printf '%s\\n%s\\n' \"$HOME\" \"$(id -u)\"", None, 10).await?;
+    let text = out.stdout_str();
+    let mut lines = text.lines();
+    let home = lines.next().unwrap_or("").trim().to_string();
+    let uid = lines.next().unwrap_or("").trim().to_string();
+    if home.is_empty() || uid.is_empty() {
+        bail!("Couldn't read the Mac account's home folder");
+    }
+    Ok(Paths {
+        src: format!("{home}/Library/Application Support/MiniLink/turbo"),
+        app: format!("{home}/Applications/MiniLink Turbo.app"),
+        plist: format!("{home}/Library/LaunchAgents/{LABEL}.plist"),
+        log: format!("{home}/Library/Logs/MiniLink/turbo.log"),
+        uid,
+    })
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn plist(p: &Paths) -> String {
+    let binary = xml_escape(&p.binary());
+    let log = xml_escape(&p.log);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{binary}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// The helper's source, bundle description and build steps together; a change to any means a rebuild.
+fn source_hash() -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(SOURCE.as_bytes());
+    h.update(INFO_PLIST.as_bytes());
+    h.update(BUILD_SCRIPT.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn write_file(conn: &SshConn, path: &str, contents: &str) -> Result<()> {
+    let cmd = format!("cat > {}", shell_quote(path));
+    let out = conn.exec_timeout(&cmd, Some(contents.as_bytes()), 20).await?;
+    if out.code != Some(0) {
+        bail!("Couldn't write {path}: {}", out.stderr_str().trim());
+    }
+    Ok(())
+}
+
+/// Reads "Screen Recording allowed, Accessibility NOT allowed" from the helper's last start.
+fn permissions(log: &str) -> (Option<bool>, Option<bool>) {
+    let Some(line) = log.lines().rev().find(|l| l.contains(" starting; Screen Recording ")) else {
+        return (None, None);
+    };
+    let screen = line.split("Screen Recording ").nth(1).map(|s| s.starts_with("allowed"));
+    let input = line.split("Accessibility ").nth(1).map(|s| s.starts_with("allowed"));
+    (screen, input)
+}
+
+pub async fn status(conn: &SshConn) -> Result<Status> {
+    let p = paths(conn).await?;
+    status_at(conn, &p).await
+}
+
+async fn status_at(conn: &SshConn, p: &Paths) -> Result<Status> {
+    let cmd = format!(
+        "[ -x {binary} ] && echo installed; launchctl print {target} 2>/dev/null | grep -q 'state = running' && echo running; \
+         xcode-select -p >/dev/null 2>&1 && echo tools; echo \"hash=$(cat {hash} 2>/dev/null)\"; echo ---; tail -n 40 {log} 2>/dev/null",
+        binary = shell_quote(&p.binary()),
+        target = p.target(),
+        hash = shell_quote(&p.hash_file()),
+        log = shell_quote(&p.log),
+    );
+    let out = conn.exec_timeout(&cmd, None, 15).await?.stdout_str();
+    let (head, log) = out.split_once("---\n").unwrap_or((&out, ""));
+    let remote_hash = head.lines().find_map(|l| l.strip_prefix("hash=")).unwrap_or("").trim();
+    let (screen, input) = permissions(log);
+    Ok(Status {
+        installed: head.lines().any(|l| l == "installed"),
+        running: head.lines().any(|l| l == "running"),
+        up_to_date: remote_hash == source_hash(),
+        tools: head.lines().any(|l| l == "tools"),
+        screen,
+        input,
+        log: log.trim_end().to_string(),
+    })
+}
+
+fn build_script(p: &Paths) -> String {
+    BUILD_SCRIPT
+        .replace("{src}", &shell_quote(&p.src))
+        .replace("{new}", &shell_quote(&format!("{}.new", p.app)))
+        .replace("{app}", &shell_quote(&p.app))
+        .replace("{label}", LABEL)
+        .replace("{hash}", &source_hash())
+        .replace("{target}", &p.target())
+}
+
+/// Builds the helper on the Mac and swaps it in. Rebuilding changes its signature, so macOS asks for
+/// its permissions again; that's why this only runs when the source changed.
+async fn build(conn: &SshConn, p: &Paths) -> Result<()> {
+    write_file(conn, &format!("{}/main.swift", p.src), SOURCE).await.context("uploading the helper's source")?;
+    write_file(conn, &format!("{}/Info.plist", p.src), INFO_PLIST).await?;
+    let out = conn.exec_timeout(&build_script(p), None, 300).await.context("building the helper on the Mac")?;
+    let stdout = out.stdout_str();
+    if stdout.contains("NO_TOOLS") {
+        bail!("The Mac needs Apple's Command Line Tools to build Turbo. On the Mac, open Terminal and run: xcode-select --install");
+    }
+    if !stdout.contains("BUILT") {
+        let err = out.stderr_str();
+        let detail = err.lines().filter(|l| l.contains("error")).take(5).collect::<Vec<_>>().join("\n");
+        bail!("Building Turbo on the Mac failed: {}", if detail.is_empty() { err.trim() } else { &detail });
+    }
+    Ok(())
+}
+
+/// Installs (building if needed) and starts the helper.
+pub async fn install(conn: &SshConn, password: &str) -> Result<Status> {
+    let p = paths(conn).await?;
+    let dirs = [p.src.clone(), dir_of(&p.app), dir_of(&p.plist), dir_of(&p.log)]
+        .iter()
+        .map(|d| shell_quote(d))
+        .collect::<Vec<_>>()
+        .join(" ");
+    conn.exec_timeout(&format!("mkdir -p {dirs}"), None, 10).await?;
+
+    let before = status_at(conn, &p).await?;
+    let rebuilt = !before.installed || !before.up_to_date;
+    if rebuilt {
+        build(conn, &p).await?;
+    }
+    write_file(conn, &p.plist, &plist(&p)).await.context("installing the background job")?;
+
+    let start = format!(
+        "launchctl bootout {target} 2>/dev/null; sleep 1; : > {log}; launchctl bootstrap gui/{uid} {plist}",
+        target = p.target(),
+        log = shell_quote(&p.log),
+        uid = p.uid,
+        plist = shell_quote(&p.plist),
+    );
+    let out = conn.exec_timeout(&start, None, 20).await?;
+    if out.code != Some(0) {
+        // From an SSH session macOS sometimes refuses to start jobs in the desktop session;
+        // as an administrator we can do it with sudo instead.
+        let retry = format!("launchctl bootstrap gui/{} {}", p.uid, shell_quote(&p.plist));
+        let out = conn.sudo(&retry, password, 20).await?;
+        if out.code != Some(0) {
+            bail!("macOS wouldn't start Turbo: {}", out.stderr_str().trim());
+        }
+    }
+    let status = wait_listening(conn, &p).await?;
+    if rebuilt && before.installed {
+        forget_old_permissions(conn).await?;
+        return restart(conn).await;
+    }
+    Ok(status)
+}
+
+/// A rebuilt helper has a new signature, so the permissions macOS gave the old build no longer
+/// apply, but macOS keeps showing them (a switch that's on but doesn't work) and doesn't ask again.
+/// Clearing them makes it ask afresh. This only works once the new build has run; clearing them
+/// any earlier leaves macOS silently refusing it.
+async fn forget_old_permissions(conn: &SshConn) -> Result<()> {
+    conn.exec_timeout(
+        &format!("for s in ScreenCapture Accessibility PostEvent; do tccutil reset \"$s\" {LABEL} >/dev/null 2>&1; done; true"),
+        None,
+        20,
+    )
+    .await?;
+    Ok(())
+}
+
+fn dir_of(path: &str) -> String {
+    path.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_else(|| path.to_string())
+}
+
+/// Polls the log until the helper says it's listening (or gives up after a few seconds).
+async fn wait_listening(conn: &SshConn, p: &Paths) -> Result<Status> {
+    let mut last = None;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let s = status_at(conn, p).await?;
+        let done = s.log.contains("listening on") || s.log.contains("couldn't listen");
+        last = Some(s);
+        if done {
+            break;
+        }
+    }
+    match last {
+        Some(s) => Ok(s),
+        None => status_at(conn, p).await,
+    }
+}
+
+/// Restarts the helper, e.g. after its permissions were granted.
+pub async fn restart(conn: &SshConn) -> Result<Status> {
+    let p = paths(conn).await?;
+    let out = conn.exec_timeout(&format!("launchctl kickstart -k {}", p.target()), None, 15).await?;
+    if out.code != Some(0) {
+        bail!("Couldn't restart Turbo: {}", out.stderr_str().trim());
+    }
+    wait_listening(conn, &p).await
+}
+
+pub async fn uninstall(conn: &SshConn) -> Result<Status> {
+    let p = paths(conn).await?;
+    let cmd = format!(
+        "launchctl bootout {} 2>/dev/null; rm -f {}; rm -rf {} {}",
+        p.target(),
+        shell_quote(&p.plist),
+        shell_quote(&p.app),
+        shell_quote(&p.src),
+    );
+    conn.exec_timeout(&cmd, None, 20).await?;
+    status_at(conn, &p).await
+}
+
+// ---------- the stream bridge ----------
+
+pub struct Bridge {
+    pub port: u16,
+    pub token: String,
+}
+
+/// Returns the current SSH connection to the Mac, if there is one.
+pub type ConnFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Arc<SshConn>>> + Send>> + Send + Sync>;
+pub type LogFn = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Close code telling the viewer the helper isn't running on the Mac (or SSH is down).
+const CLOSE_UNREACHABLE: u16 = 4001;
+
+/// Starts the local WebSocket server the Turbo viewer connects to. Only listens on 127.0.0.1 and
+/// only accepts connections that know the random per-launch token.
+pub async fn start(conn: ConnFn, log: LogFn) -> Result<Bridge> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let token: String = {
+        use rand::Rng;
+        let mut rng = rand::rng();
+        (0..32).map(|_| format!("{:x}", rng.random_range(0..16u8))).collect()
+    };
+    let expected = format!("/{token}");
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let expected = expected.clone();
+            let conn = conn.clone();
+            let log = log.clone();
+            tokio::spawn(async move {
+                if let Err(e) = handle(stream, &expected, conn, log.clone()).await {
+                    log(format!("turbo bridge error: {e}"));
+                }
+            });
+        }
+    });
+
+    Ok(Bridge { port, token })
+}
+
+async fn handle(stream: TcpStream, expected: &str, conn: ConnFn, log: LogFn) -> Result<()> {
+    stream.set_nodelay(true)?;
+    let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        if req.uri().path() != expected {
+            let mut err = ErrorResponse::new(Some("forbidden".into()));
+            *err.status_mut() = StatusCode::FORBIDDEN;
+            return Err(err);
+        }
+        Ok(resp)
+    };
+    let ws = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let close = |reason: String| {
+        Message::Close(Some(CloseFrame { code: CloseCode::from(CLOSE_UNREACHABLE), reason: reason.into() }))
+    };
+
+    let Some(ssh) = conn().await else {
+        let _ = ws_tx.send(close("not connected to the Mac over SSH".into())).await;
+        bail!("no SSH connection");
+    };
+    let channel = match tokio::time::timeout(Duration::from_secs(8), ssh.tunnel("127.0.0.1", PORT)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            let _ = ws_tx.send(close(format!("Turbo isn't answering on the Mac ({e})"))).await;
+            bail!("couldn't reach Turbo on the Mac: {e}");
+        }
+        Err(_) => {
+            let _ = ws_tx.send(close("timed out reaching Turbo on the Mac".into())).await;
+            bail!("timed out opening the tunnel");
+        }
+    };
+    log("turbo: tunnel to the Mac's helper open".into());
+    let (mut mac_rx, mut mac_tx) = tokio::io::split(channel.into_stream());
+    let started = Instant::now();
+    let mut from_mac = 0u64;
+    let mut frames = 0u64;
+
+    let upstream = async {
+        // The viewer sends complete protocol messages; pass them through as they are.
+        while let Some(msg) = ws_rx.next().await {
+            match msg? {
+                Message::Binary(data) => mac_tx.write_all(&data).await?,
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        let _ = mac_tx.shutdown().await;
+        anyhow::Ok("the viewer closed the stream")
+    };
+    let downstream = async {
+        // Split the Mac's byte stream into messages so each WebSocket message is exactly one.
+        let mut header = [0u8; 5];
+        loop {
+            if mac_rx.read_exact(&mut header).await.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            if len > 64 << 20 {
+                bail!("the helper sent a {len}-byte message");
+            }
+            let mut msg = vec![0u8; 5 + len];
+            msg[..5].copy_from_slice(&header);
+            mac_rx.read_exact(&mut msg[5..]).await?;
+            from_mac += msg.len() as u64;
+            if header[0] == 0x03 {
+                frames += 1;
+            }
+            ws_tx.send(Message::Binary(Bytes::from(msg))).await?;
+        }
+        let _ = ws_tx.send(Message::Close(None)).await;
+        anyhow::Ok("the Mac's helper closed the stream")
+    };
+    let ended = tokio::select! {
+        r = upstream => r,
+        r = downstream => r,
+    };
+    // Finish the WebSocket closing handshake so the viewer sees a clean close.
+    let _ = ws_tx.close().await;
+    let why = match &ended {
+        Ok(reason) => reason.to_string(),
+        Err(e) => format!("error: {e}"),
+    };
+    let secs = started.elapsed().as_secs_f64();
+    log(format!(
+        "turbo: stream closed after {secs:.1}s ({why}); {frames} frames, {:.1} MB, {:.1} Mbps average",
+        from_mac as f64 / 1e6,
+        from_mac as f64 * 8.0 / 1e6 / secs.max(0.001),
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_paths() -> Paths {
+        Paths {
+            uid: "501".into(),
+            src: "/Users/a&b/Library/Application Support/MiniLink/turbo".into(),
+            app: "/Users/a&b/Applications/MiniLink Turbo.app".into(),
+            plist: "/Users/a&b/Library/LaunchAgents/app.minilink.turbo.plist".into(),
+            log: "/Users/a&b/Library/Logs/MiniLink/turbo.log".into(),
+        }
+    }
+
+    #[test]
+    fn plist_runs_the_bundle_binary() {
+        let p = sample_paths();
+        let x = plist(&p);
+        assert!(x.contains("<string>/Users/a&amp;b/Applications/MiniLink Turbo.app/Contents/MacOS/MiniLinkTurbo</string>"));
+        assert!(x.contains("<string>Aqua</string>"));
+        assert_eq!(p.target(), "gui/501/app.minilink.turbo");
+    }
+
+    #[test]
+    fn build_script_fills_every_placeholder() {
+        let script = build_script(&sample_paths());
+        for name in ["src", "new", "app", "label", "hash", "target"] {
+            assert!(!script.contains(&format!("{{{name}}}")), "{{{name}}} left in the script");
+        }
+        assert!(script.contains("cd '/Users/a&b/Library/Application Support/MiniLink/turbo'"));
+        assert!(script.contains("mv '/Users/a&b/Applications/MiniLink Turbo.app.new' '/Users/a&b/Applications/MiniLink Turbo.app'"));
+        assert!(script.contains("--options runtime --identifier app.minilink.turbo"));
+    }
+
+    #[test]
+    fn reads_permissions_from_the_log() {
+        let log = "2026-10-26T08:00:00Z MiniLink Turbo 1 starting; Screen Recording NOT allowed, Accessibility NOT allowed\n\
+                   2026-10-26T08:05:00Z MiniLink Turbo 1 starting; Screen Recording allowed, Accessibility NOT allowed\n\
+                   2026-10-26T08:05:00Z listening on 127.0.0.1:47800";
+        assert_eq!(permissions(log), (Some(true), Some(false)));
+        assert_eq!(permissions("nothing yet"), (None, None));
+    }
+
+    #[test]
+    fn source_hash_is_hex_sha256() {
+        let h = source_hash();
+        assert_eq!(h.len(), 64);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+}

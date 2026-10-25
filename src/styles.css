@@ -73,6 +73,7 @@ code { font-size: 12.5px; background: var(--panel-2); padding: 1px 5px; border-r
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
 .dot.ok { background: var(--green); box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18); }
 .dot.bad { background: var(--red); box-shadow: 0 0 0 3px rgba(255, 95, 87, 0.16); }
+.dot.warn { background: var(--amber); box-shadow: 0 0 0 3px rgba(255, 176, 32, 0.16); }
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav-item {
   display: flex; align-items: center; gap: 11px;
@@ -433,3 +434,9 @@ dialog#modal::backdrop { background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(
 @media (max-width: 1040px) {
   .split, .setup-grid, .settings-grid { grid-template-columns: 1fr; }
 }
+
+/* Turbo viewer */
+.turbo-canvas { display: block; width: 100%; height: 100%; object-fit: contain; outline: none; background: #050607; }
+.turbo-canvas.native { width: auto; height: auto; max-width: none; object-fit: none; margin: auto; }
+.vnc-host:has(.turbo-canvas.native) { overflow: auto; }
+.turbo-stats { font-variant-numeric: tabular-nums; min-width: 92px; }

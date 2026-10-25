@@ -3,6 +3,7 @@ mod icons;
 mod net;
 mod ssh;
 mod stats;
+mod turbo;
 mod vdisplay;
 mod vnc;
 
@@ -70,6 +71,7 @@ pub struct AppState {
     poke: Notify,
     connect_lock: tokio::sync::Mutex<()>,
     bridge: Mutex<Option<(u16, String)>>,
+    turbo_bridge: Mutex<Option<(u16, String)>>,
     terms: Mutex<HashMap<u32, Arc<ChannelWriteHalf<Msg>>>>,
     next_id: AtomicU32,
     told_about_tray: AtomicBool,
@@ -778,6 +780,41 @@ async fn vdisplay_disable(st: State<'_, AppState>) -> CmdResult<vdisplay::Status
     Ok(status)
 }
 
+// ---------- commands: Turbo ----------
+
+#[tauri::command]
+async fn turbo_status(st: State<'_, AppState>) -> CmdResult<turbo::Status> {
+    let conn = st.conn().await?;
+    turbo::status(&conn).await.map_err(err)
+}
+
+/// Builds (if needed), installs and starts the Turbo helper on the Mac.
+#[tauri::command]
+async fn turbo_install(st: State<'_, AppState>) -> CmdResult<turbo::Status> {
+    let conn = st.conn().await?;
+    let password = st.password()?;
+    turbo::install(&conn, &password).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn turbo_restart(st: State<'_, AppState>) -> CmdResult<turbo::Status> {
+    let conn = st.conn().await?;
+    turbo::restart(&conn).await.map_err(err)
+}
+
+#[tauri::command]
+async fn turbo_uninstall(st: State<'_, AppState>) -> CmdResult<turbo::Status> {
+    let conn = st.conn().await?;
+    turbo::uninstall(&conn).await.map_err(err)
+}
+
+/// Where the Turbo viewer connects: the local WebSocket that tunnels to the helper.
+#[tauri::command]
+fn turbo_url(st: State<'_, AppState>) -> CmdResult<String> {
+    let (port, token) = st.turbo_bridge.lock().unwrap().clone().ok_or("Turbo bridge isn't running")?;
+    Ok(format!("ws://127.0.0.1:{port}/{token}"))
+}
+
 #[derive(Serialize)]
 struct ExecResult {
     code: Option<u32>,
@@ -1075,6 +1112,7 @@ pub fn run() {
                 poke: Notify::new(),
                 connect_lock: tokio::sync::Mutex::new(()),
                 bridge: Mutex::new(None),
+                turbo_bridge: Mutex::new(None),
                 terms: Mutex::new(HashMap::new()),
                 next_id: AtomicU32::new(1),
                 told_about_tray: AtomicBool::new(false),
@@ -1092,6 +1130,18 @@ pub fn run() {
             });
             let bridge = tauri::async_runtime::block_on(vnc::start(target, bridge_log))?;
             *app.state::<AppState>().bridge.lock().unwrap() = Some((bridge.port, bridge.token));
+
+            let conn_handle = app.handle().clone();
+            let turbo_conn: turbo::ConnFn = Arc::new(move || {
+                let h = conn_handle.clone();
+                Box::pin(async move { h.state::<AppState>().conn().await.ok() })
+            });
+            let log_handle = app.handle().clone();
+            let turbo_log: turbo::LogFn = Arc::new(move |line: String| {
+                let _ = log_handle.emit("vnc-log", line);
+            });
+            let tb = tauri::async_runtime::block_on(turbo::start(turbo_conn, turbo_log))?;
+            *app.state::<AppState>().turbo_bridge.lock().unwrap() = Some((tb.port, tb.token));
 
             let open = MenuItem::with_id(app, "open", "Open MiniLink", true, None::<&str>)?;
             let screen = MenuItem::with_id(app, "screen", "View screen", true, None::<&str>)?;
@@ -1177,6 +1227,11 @@ pub fn run() {
             screen_diagnostics,
             screen_locked,
             run_command,
+            turbo_status,
+            turbo_install,
+            turbo_restart,
+            turbo_uninstall,
+            turbo_url,
             term_open,
             term_write,
             term_resize,

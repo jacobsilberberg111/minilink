@@ -217,6 +217,11 @@ impl SshConn {
         Ok(ch)
     }
 
+    /// Opens a TCP connection from the Mac to host:port, carried over SSH (port forwarding).
+    pub async fn tunnel(&self, host: &str, port: u32) -> Result<Channel<Msg>> {
+        Ok(self.handle.channel_open_direct_tcpip(host, port, "127.0.0.1", 0).await?)
+    }
+
     pub async fn sftp(&self) -> Result<Arc<SftpSession>> {
         let mut guard = self.sftp.lock().await;
         if let Some(s) = guard.as_ref() {
