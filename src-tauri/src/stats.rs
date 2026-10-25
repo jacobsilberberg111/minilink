@@ -14,7 +14,7 @@ echo "model=$(sysctl -n hw.model)"
 echo "chip=$(sysctl -n machdep.cpu.brand_string)"
 echo "ncpu=$(sysctl -n hw.ncpu)"
 echo "memtotal=$(sysctl -n hw.memsize)"
-echo "boot=$(sysctl -n kern.boottime | sed -E 's/^.*sec = ([0-9]+).*$/\1/')"
+echo "boot=$(sysctl -n kern.boottime | sed -E 's/^[^0-9]*([0-9]+).*$/\1/')"
 echo "now=$(date +%s)"
 echo "load=$(sysctl -n vm.loadavg | tr -d '{}')"
 echo "swap=$(sysctl -n vm.swapusage)"
@@ -135,9 +135,12 @@ pub fn parse(output: &str, prev: Option<&Stats>) -> Stats {
         ..Default::default()
     };
 
-    if let (Some(boot), Some(now)) = (num::<u64>(kv.get("boot")), num::<u64>(kv.get("now"))) {
-        s.uptime_secs = now.saturating_sub(boot);
+    if let Some(now) = num::<u64>(kv.get("now")) {
         s.sampled_at = now;
+        // A boot time before 2001 means the value was misread; show no uptime rather than decades.
+        if let Some(boot) = num::<u64>(kv.get("boot")).filter(|b| *b > 978_307_200 && *b <= now) {
+            s.uptime_secs = now - boot;
+        }
     }
 
     let loads: Vec<f32> = get("load").split_whitespace().filter_map(|v| v.parse().ok()).collect();
@@ -263,6 +266,10 @@ proc=456|10.0|4.5|Google Chrome Helper
         assert!(!s.filevault_on);
         assert_eq!(s.top.len(), 2);
         assert_eq!(s.top[1].name, "Google Chrome Helper");
+
+        // Microseconds misread as the boot time must not turn into a 56-year uptime.
+        let bad = parse(&SAMPLE.replace("boot=1761300000", "boot=123456"), None);
+        assert_eq!(bad.uptime_secs, 0);
 
         let mut later = SAMPLE.replace("now=1761386400", "now=1761386410");
         later = later.replace("net=1000000 500000", "net=1100000 520000");

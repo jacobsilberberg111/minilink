@@ -26,6 +26,7 @@ let lastClipSent = null;
 let lastClipFromMac = null;
 let visible = false;
 let wantConnected = false;
+let blackCheck = null;
 
 const combos = [
   { label: 'Spotlight', keys: ['Super_L', 'space'], hint: '⌘ Space' },
@@ -117,6 +118,9 @@ export async function connect() {
     return;
   }
 
+  // A headless Mac's display sleeps and Screen Sharing then shows black; nudge it awake first.
+  wakeDisplay();
+
   try {
     rfb = new RFB(r.canvasHost, info.url, {
       credentials: { username: info.username, password: info.password },
@@ -142,10 +146,14 @@ export async function connect() {
     setOverlay(null);
     rfb.focus();
     syncClipboardToMac();
+    clearTimeout(blackCheck);
+    blackCheck = setTimeout(checkForBlack, 5000);
   });
   rfb.addEventListener('disconnect', (e) => {
     const clean = e.detail?.clean;
     rfb = null;
+    clearTimeout(blackCheck);
+    r.blackHint.hidden = true;
     if (!wantConnected) {
       setState('idle');
       setOverlay('idle', 'Screen disconnected', null, [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
@@ -176,6 +184,52 @@ export async function connect() {
   rfb.addEventListener('desktopname', (e) => {
     r.title.textContent = e.detail?.name || 'Screen';
   });
+}
+
+async function wakeDisplay(announce = false) {
+  if (!store.status?.ssh_connected) {
+    if (announce) toast('Waking the display needs Remote Login. Try moving the mouse over the screen instead.', 'info');
+    return;
+  }
+  try {
+    await invoke('wake_display');
+    if (announce) toast('Sent a wake-up to the Mac’s display', 'success');
+  } catch (e) {
+    if (announce) toast(`Couldn’t wake the display: ${e}`, 'error');
+  }
+}
+
+/** True if a sample of the picture is all (near) black. */
+function looksBlack() {
+  const canvas = r.canvasHost.querySelector('canvas');
+  if (!canvas || !canvas.width || !canvas.height) return false;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    for (let i = 1; i < 8; i++) {
+      for (let j = 1; j < 8; j++) {
+        const px = ctx.getImageData(Math.floor((canvas.width * i) / 8), Math.floor((canvas.height * j) / 8), 1, 1).data;
+        if (px[0] > 12 || px[1] > 12 || px[2] > 12) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function checkForBlack(retried = false) {
+  if (!rfb || state !== 'connected') return;
+  if (!looksBlack()) {
+    r.blackHint.hidden = true;
+    return;
+  }
+  if (!retried) {
+    // One more nudge before bothering the user; the first wake-up can race the connection.
+    await wakeDisplay();
+    blackCheck = setTimeout(() => checkForBlack(true), 3000);
+    return;
+  }
+  r.blackHint.hidden = false;
 }
 
 async function enableAndConnect() {
@@ -244,6 +298,23 @@ export function mountScreen(el) {
   r.connectBtn = h('button.btn.sm', { onclick: () => (rfb || state === 'connecting' ? disconnect() : connect()) });
   r.canvasHost = h('div.vnc-host');
   r.overlay = h('div.vnc-overlay');
+  r.blackHint = h('div.black-hint', { hidden: true },
+    icon('info', 18),
+    h('div',
+      h('div.black-hint-title', 'Only seeing black?'),
+      h('div.small.muted', 'The Mac’s display may be asleep. If waking it doesn’t help, macOS may not be drawing a desktop because no monitor is attached. A cheap HDMI “dummy plug” in the Mac’s HDMI port fixes that.'),
+    ),
+    h('div.row-gap',
+      h('button.btn.sm.primary', {
+        onclick: async () => {
+          r.blackHint.hidden = true;
+          await wakeDisplay(true);
+          blackCheck = setTimeout(() => checkForBlack(true), 3000);
+        },
+      }, icon('sun', 14), 'Wake display'),
+      h('button.btn.sm.ghost', { onclick: () => (r.blackHint.hidden = true) }, 'Dismiss'),
+    ),
+  );
   const quality = h('input.range', { type: 'range', min: 0, max: 9, value: prefs.quality, title: 'Image quality' });
   quality.addEventListener('change', () => {
     prefs.quality = Number(quality.value);
@@ -261,9 +332,13 @@ export function mountScreen(el) {
         toggle('Ctrl = ⌘', 'ctrlAsCmd'),
         toggle('Sync clipboard', 'syncClipboard'),
         h('div.tb-sep'),
-        dropdown([icon('keyboard', 14), 'Keys'], combos.map((c) =>
-          h('button.menu-item', { onclick: () => sendCombo(c.keys) }, h('span', c.label), h('kbd', c.hint)),
-        )),
+        dropdown([icon('keyboard', 14), 'Keys'], [
+          h('button.menu-item', { onclick: () => wakeDisplay(true) }, h('span', 'Wake display'), icon('sun', 14)),
+          h('div.menu-sep'),
+          ...combos.map((c) =>
+            h('button.menu-item', { onclick: () => sendCombo(c.keys) }, h('span', c.label), h('kbd', c.hint)),
+          ),
+        ]),
         dropdown([icon('clipboard', 14), 'Clipboard'], [
           h('button.menu-item', { onclick: () => syncClipboardToMac(true) }, icon('upload', 14), 'Send PC clipboard to Mac'),
           h('button.menu-item', { onclick: pullClipboardFromMac }, icon('download', 14), 'Copy Mac clipboard to PC'),
@@ -272,7 +347,7 @@ export function mountScreen(el) {
         h('button.btn.sm.icon-only', { title: 'Full screen (F11)', onclick: toggleFullscreen }, icon('maximize', 14)),
       ),
     ),
-    h('div.vnc-stage', r.canvasHost, r.overlay),
+    h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint),
   );
   setState('idle');
   setOverlay('idle', 'See and control your Mac', 'Connects to macOS Screen Sharing on your Mac mini.', [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);

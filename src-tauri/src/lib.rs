@@ -596,6 +596,15 @@ async fn power(st: State<'_, AppState>, action: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// Wakes the Mac's display by declaring user activity. A headless Mac's display sleeps
+/// like any other, and Screen Sharing then shows a black picture until something wakes it.
+#[tauri::command]
+async fn wake_display(st: State<'_, AppState>) -> CmdResult<()> {
+    let conn = st.conn().await?;
+    conn.exec_timeout("caffeinate -u -t 2", None, 6).await.map_err(err)?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn wake(st: State<'_, AppState>) -> CmdResult<usize> {
     let cfg = st.cfg();
@@ -1026,6 +1035,7 @@ pub fn run() {
             clipboard_from_mac,
             power,
             wake,
+            wake_display,
             make_always_on,
             enable_screen_sharing,
             run_command,
