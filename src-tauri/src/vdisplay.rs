@@ -10,6 +10,12 @@ use std::time::Duration;
 const LABEL: &str = "app.minilink.virtualdisplay";
 const SCRIPT: &str = include_str!("../../mac/virtual-display.js");
 
+/// The script with any Windows line endings (from a git checkout) removed, so its hash, which
+/// decides when the Mac's copy is replaced, doesn't depend on how git checked it out.
+fn script() -> String {
+    SCRIPT.replace("\r\n", "\n")
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
     pub installed: bool,
@@ -95,7 +101,7 @@ async fn write_file(conn: &SshConn, path: &str, contents: &str) -> Result<()> {
 
 fn script_hash() -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(SCRIPT.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(script().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub async fn status(conn: &SshConn) -> Result<Status> {
@@ -128,7 +134,7 @@ pub async fn enable(conn: &SshConn, password: &str, width: u32, height: u32) -> 
         .collect::<Vec<_>>()
         .join(" ");
     conn.exec_timeout(&format!("mkdir -p {dirs}"), None, 10).await?;
-    write_file(conn, &p.script, SCRIPT).await.context("installing the display script")?;
+    write_file(conn, &p.script, &script()).await.context("installing the display script")?;
     write_file(conn, &p.plist, &plist(&p, width, height)).await.context("installing the background job")?;
 
     let target = format!("{}/{LABEL}", p.domain());

@@ -25,6 +25,12 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 const LABEL: &str = "app.minilink.turbo";
 const PORT: u32 = 47800;
 const SOURCE: &str = include_str!("../../mac/turbo/main.swift");
+
+/// The helper's source with any Windows line endings (from a git checkout) removed. Its hash decides
+/// when the Mac rebuilds the helper, which resets its permissions, so it mustn't depend on that.
+fn source() -> String {
+    SOURCE.replace("\r\n", "\n")
+}
 const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -146,7 +152,7 @@ fn plist(p: &Paths) -> String {
 fn source_hash() -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(SOURCE.as_bytes());
+    h.update(source().as_bytes());
     h.update(INFO_PLIST.as_bytes());
     h.update(BUILD_SCRIPT.as_bytes());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -213,7 +219,7 @@ fn build_script(p: &Paths) -> String {
 /// Builds the helper on the Mac and swaps it in. Rebuilding changes its signature, so macOS asks for
 /// its permissions again; that's why this only runs when the source changed.
 async fn build(conn: &SshConn, p: &Paths) -> Result<()> {
-    write_file(conn, &format!("{}/main.swift", p.src), SOURCE).await.context("uploading the helper's source")?;
+    write_file(conn, &format!("{}/main.swift", p.src), &source()).await.context("uploading the helper's source")?;
     write_file(conn, &format!("{}/Info.plist", p.src), INFO_PLIST).await?;
     let out = conn.exec_timeout(&build_script(p), None, 300).await.context("building the helper on the Mac")?;
     let stdout = out.stdout_str();
@@ -503,6 +509,11 @@ mod tests {
                    2026-10-26T08:05:00Z listening on 127.0.0.1:47800";
         assert_eq!(permissions(log), (Some(true), Some(false)));
         assert_eq!(permissions("nothing yet"), (None, None));
+    }
+
+    #[test]
+    fn source_has_no_windows_line_endings() {
+        assert!(!source().contains('\r'));
     }
 
     #[test]

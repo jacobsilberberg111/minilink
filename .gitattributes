@@ -1,0 +1,3 @@
+# Files MiniLink copies to the Mac byte for byte (and hashes to tell when they changed) keep Unix
+# line endings in every checkout.
+mac/** text eol=lf
