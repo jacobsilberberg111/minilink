@@ -1,9 +1,9 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Channel } from '@tauri-apps/api/core';
-import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { h, icon } from './ui.js';
+import { h, icon, toast } from './ui.js';
 import { invoke, listen, store, subscribe } from './store.js';
+import { readText, writeText, pcToMac, macToPc } from './clipboard.js';
 
 let term, fit, r = {};
 let sessionId = null;
@@ -73,6 +73,35 @@ async function open() {
   }
 }
 
+/** Copies the terminal selection to the PC clipboard. Shortcuts pass quiet to skip the toast. */
+async function copySelection(quiet = false) {
+  const sel = term.getSelection();
+  if (!sel) {
+    if (!quiet) toast('Select some text in the terminal first, then press Copy', 'info');
+    term.focus();
+    return;
+  }
+  try {
+    await writeText(sel);
+    if (!quiet) toast('Copied to the PC clipboard', 'success');
+  } catch (e) {
+    toast(`Couldn’t copy: ${e}`, 'error');
+  }
+  term.focus();
+}
+
+/** Types the PC clipboard into the terminal (as a paste, so the shell doesn't run each line). */
+async function pasteFromPc() {
+  try {
+    const text = await readText();
+    if (text) term.paste(text);
+    else toast('The PC clipboard is empty', 'info');
+  } catch {
+    toast('The PC clipboard doesn’t hold any text', 'info');
+  }
+  term.focus();
+}
+
 async function restart() {
   if (sessionId != null) {
     const id = sessionId;
@@ -90,7 +119,17 @@ export function mountTerminal(el) {
   el.replaceChildren(
     h('header.view-head.compact',
       h('div', h('h1', 'Terminal')),
-      h('div.toolbar', r.status, h('button.btn.sm', { onclick: restart }, icon('plus', 14), 'New session')),
+      h('div.toolbar',
+        r.status,
+        h('div.tb-sep'),
+        h('button.btn.sm', { title: 'Copy the selected text to this PC (Ctrl+Shift+C, or right-click a selection)', onclick: () => copySelection() }, icon('copy', 14), 'Copy'),
+        h('button.btn.sm', { title: 'Paste this PC’s clipboard into the terminal (Ctrl+Shift+V, or right-click)', onclick: pasteFromPc }, icon('clipboard', 14), 'Paste'),
+        h('div.tb-sep'),
+        h('button.btn.sm', { title: 'Put this PC’s clipboard on the Mac’s clipboard, ready for ⌘V or pbpaste', onclick: pcToMac }, icon('upload', 14), 'PC → Mac'),
+        h('button.btn.sm', { title: 'Bring the Mac’s clipboard (⌘C or pbcopy) to this PC', onclick: macToPc }, icon('download', 14), 'Mac → PC'),
+        h('div.tb-sep'),
+        h('button.btn.sm', { onclick: restart }, icon('plus', 14), 'New session'),
+      ),
     ),
     h('div.term-stage', r.host, r.overlay),
   );
@@ -117,15 +156,24 @@ export function mountTerminal(el) {
   // Ctrl+Shift+C / Ctrl+Shift+V copy and paste, like Windows Terminal.
   term.attachCustomKeyEventHandler((e) => {
     if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'KeyC') {
-      const sel = term.getSelection();
-      if (sel) writeText(sel).catch(() => {});
+      copySelection(true);
       return false;
     }
     if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'KeyV') {
-      readText().then((t) => t && term.paste(t)).catch(() => {});
+      pasteFromPc();
       return false;
     }
     return true;
+  });
+  // Right-click copies a selection, or pastes when nothing is selected (like Windows Terminal).
+  r.host.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (term.hasSelection()) {
+      copySelection(true);
+      term.clearSelection();
+    } else {
+      pasteFromPc();
+    }
   });
 
   new ResizeObserver(() => visible && fit.fit()).observe(r.host);

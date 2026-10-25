@@ -1,7 +1,7 @@
 import RFB from '@novnc/novnc';
-import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { h, icon, toast } from './ui.js';
 import { invoke, store, subscribe } from './store.js';
+import { readText, writeText, macToPc } from './clipboard.js';
 
 // X11 keysyms. macOS Screen Sharing treats Super as the Command key.
 const XK = {
@@ -281,14 +281,10 @@ async function syncClipboardToMac(force = false) {
 }
 
 async function pullClipboardFromMac() {
-  try {
-    const text = await invoke('clipboard_from_mac');
-    await writeText(text);
+  const text = await macToPc();
+  if (text) {
     lastClipFromMac = text;
     lastClipSent = text;
-    toast(text ? 'Mac clipboard copied to this PC' : 'The Mac’s clipboard is empty', 'success');
-  } catch (e) {
-    toast(`Couldn’t read the Mac clipboard: ${e}`, 'error');
   }
 }
 
