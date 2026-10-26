@@ -1011,6 +1011,7 @@ export function mountScreen(el) {
         r.turboQuality,
         r.turboStats,
         r.logBtn,
+        onMac ? h('button.btn.sm', { title: 'Open the Mac in Apple’s Screen Sharing app, the smoothest viewer on a Mac', onclick: openScreenSharingApp }, icon('screen', 14), 'Screen Sharing app') : null,
         h('button.btn.sm.icon-only', { title: 'Full screen (F11)', onclick: toggleFullscreen }, icon('maximize', 14)),
       ),
     ),
@@ -1040,6 +1041,17 @@ export function mountScreen(el) {
     if (wasOnline === false && s.online && visible && wantConnected && !rfb && !turbo) setTimeout(connect, 4000);
     wasOnline = s.online;
   });
+}
+
+/** On a Mac: opens the Mac mini in Apple's Screen Sharing app, through MiniLink's connection. */
+async function openScreenSharingApp() {
+  try {
+    await invoke('open_screen_sharing_app');
+    slog('opened Apple’s Screen Sharing app on a local port MiniLink forwards to the Mac');
+    toast('Opening Screen Sharing. Sign in with your Mac username and password there.', 'success', 6000);
+  } catch (e) {
+    toast(`Couldn’t open Screen Sharing: ${e}`, 'error');
+  }
 }
 
 async function toggleFullscreen() {

@@ -79,6 +79,9 @@ pub struct AppState {
     turbo_bridge: Mutex<Option<(u16, String)>>,
     /// This device's end of remote access.
     remote: remote::Local,
+    /// A local port forwarding to the Mac's Screen Sharing, for Apple's Screen Sharing app when
+    /// MiniLink runs on a Mac. Opened the first time it's used.
+    screen_forward: tokio::sync::OnceCell<u16>,
     terms: Mutex<HashMap<u32, Arc<ChannelWriteHalf<Msg>>>>,
     next_id: AtomicU32,
     told_about_tray: AtomicBool,
@@ -1021,6 +1024,64 @@ fn turbo_url(st: State<'_, AppState>) -> CmdResult<String> {
     Ok(format!("ws://127.0.0.1:{port}/{token}"))
 }
 
+/// Opens the Mac in Apple's Screen Sharing app, when MiniLink itself runs on a Mac. The app connects
+/// to a local port that MiniLink forwards to the Mac's Screen Sharing, directly or through remote
+/// access. Apple's app gets Screen Sharing's best picture formats, which other viewers don't.
+#[tauri::command]
+async fn open_screen_sharing_app(app: AppHandle, st: State<'_, AppState>) -> CmdResult<()> {
+    if !cfg!(target_os = "macos") {
+        return Err("Apple's Screen Sharing app only exists on a Mac.".into());
+    }
+    let port = *st
+        .screen_forward
+        .get_or_try_init(|| start_screen_forward(app.clone()))
+        .await
+        .map_err(err)?;
+    let user: String = st
+        .cfg()
+        .username
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"._-".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    std::process::Command::new("open").arg(format!("vnc://{user}@127.0.0.1:{port}")).spawn().map_err(err)?;
+    Ok(())
+}
+
+async fn start_screen_forward(app: AppHandle) -> anyhow::Result<u16> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut local, _)) = listener.accept().await {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let st = app.state::<AppState>();
+                let _ = local.set_nodelay(true);
+                let via_link = st.ssh.read().await.as_ref().filter(|c| c.is_link() && !c.is_closed()).cloned();
+                let result: anyhow::Result<()> = async {
+                    match via_link {
+                        Some(conn) => {
+                            let mut mac = conn.tunnel("127.0.0.1", 5900).await?.into_stream();
+                            tokio::io::copy_bidirectional(&mut local, &mut mac).await?;
+                        }
+                        None => {
+                            let addr = st.target(st.cfg().vnc_port).ok_or_else(|| anyhow::anyhow!("no address known for the Mac"))?;
+                            let mut mac = tokio::net::TcpStream::connect(addr).await?;
+                            mac.set_nodelay(true)?;
+                            tokio::io::copy_bidirectional(&mut local, &mut mac).await?;
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    let _ = app.emit("vnc-log", format!("Screen Sharing app connection ended: {e}"));
+                }
+            });
+        }
+    });
+    Ok(port)
+}
+
 #[derive(Serialize)]
 struct ExecResult {
     code: Option<u32>,
@@ -1320,6 +1381,7 @@ pub fn run() {
                 bridge: Mutex::new(None),
                 turbo_bridge: Mutex::new(None),
                 remote: remote::Local::new(&app.path().app_config_dir()?),
+                screen_forward: tokio::sync::OnceCell::new(),
                 terms: Mutex::new(HashMap::new()),
                 next_id: AtomicU32::new(1),
                 told_about_tray: AtomicBool::new(false),
@@ -1437,6 +1499,7 @@ pub fn run() {
             vdisplay_enable,
             vdisplay_disable,
             restart_screen_sharing,
+            open_screen_sharing_app,
             screen_diagnostics,
             screen_locked,
             run_command,
