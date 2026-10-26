@@ -439,6 +439,8 @@ dialog#modal::backdrop { background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(
 .turbo-canvas { display: block; width: 100%; height: 100%; object-fit: contain; outline: none; background: #050607; }
 .turbo-canvas.native { width: auto; height: auto; max-width: none; object-fit: none; margin: auto; }
 .vnc-host:has(.turbo-canvas.native) { overflow: auto; }
+.turbo-canvas.touch { position: absolute; object-fit: fill; max-width: none; touch-action: none; -webkit-user-select: none; user-select: none; }
+.vnc-host:has(.turbo-canvas.touch) { overflow: hidden; touch-action: none; }
 .turbo-stats { font-variant-numeric: tabular-nums; min-width: 92px; }
 
 /* Remote access */
@@ -450,3 +452,46 @@ dialog#modal::backdrop { background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(
 .remote-ticket { white-space: pre-wrap; word-break: break-all; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 10px; user-select: all; }
 .invite-input { resize: vertical; word-break: break-all; }
 .mode-link { margin-top: 12px; justify-self: start; }
+
+/* Phone: the sidebar becomes a tab bar along the bottom, and everything stacks in one column. */
+@media (max-width: 760px) {
+  .app { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) auto; height: 100dvh; }
+  .main { grid-row: 1; }
+  .sidebar {
+    grid-row: 2; flex-direction: row; padding: 0 4px env(safe-area-inset-bottom); gap: 0;
+    border-right: 0; border-top: 1px solid var(--border);
+  }
+  .sidebar .brand, .sidebar .device-card, .sidebar-foot { display: none; }
+  .nav { flex-direction: row; width: 100%; }
+  .nav-item { flex: 1; flex-direction: column; gap: 3px; padding: 8px 2px 7px; font-size: 10.5px; justify-content: center; }
+  .view { padding: calc(16px + env(safe-area-inset-top)) 14px 24px; }
+  .view.flush { padding-top: env(safe-area-inset-top); }
+  .view-head { margin-bottom: 14px; }
+  .view-head h1 { font-size: 20px; }
+  .view-head.compact { padding: 8px 10px; }
+  .view-head.compact > div:first-child { display: none; }
+  .toolbar { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; width: 100%; }
+  .toolbar::-webkit-scrollbar { display: none; }
+  .toolbar > * { flex: none; }
+  .desk-only { display: none !important; }
+  .metrics, .split, .setup-grid, .settings-grid { grid-template-columns: 1fr; }
+  .setup-hero { flex-direction: column; text-align: center; }
+}
+@media (min-width: 761px) {
+  .phone-only { display: none !important; }
+}
+
+/* Phone keyboard bar (Screen tab) */
+.phone-kbd {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: flex; gap: 6px; padding: 6px 8px;
+  overflow-x: auto; scrollbar-width: none; background: rgba(13, 15, 18, 0.94); border-top: 1px solid var(--border);
+}
+.phone-kbd[hidden] { display: none; }
+.kbd-key {
+  flex: none; min-width: 42px; height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border-strong);
+  background: var(--panel); color: var(--text); font: 600 14px/1 inherit; -webkit-user-select: none; user-select: none;
+}
+.kbd-key.active { background: var(--accent); color: #05080a; border-color: var(--accent); }
+/* 16px keeps the phone from zooming in when the text box takes focus. */
+.kbd-input { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; font-size: 16px; border: 0; padding: 0; resize: none; }
+.btn.active { border-color: var(--accent); color: var(--accent); }

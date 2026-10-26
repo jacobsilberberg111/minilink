@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "app.minilink.phone",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "MiniLink",
+        "theme": "Dark",
+        "backgroundColor": "#0d0f12"
+      }
+    ]
+  },
+  "bundle": {
+    "iOS": {
+      "minimumSystemVersion": "17.0"
+    }
+  }
+}

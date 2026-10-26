@@ -2,6 +2,9 @@
 // sends mouse and keyboard input back. The wire format is described in mac/turbo/main.swift; the
 // app's bridge delivers each message as one WebSocket message.
 
+import { touch } from './ui.js';
+import { installTouch, keyFor, plainText } from './turbotouch.js';
+
 const T = { hello: 0x01, frame: 0x03, status: 0x05, input: 0x10, keyframe: 0x11, settings: 0x12, ack: 0x13 };
 
 /** WebSocket close code the bridge uses when the helper on the Mac can't be reached. */
@@ -77,6 +80,8 @@ export class TurboViewer extends EventTarget {
     this.setScale(opts.scale);
     host.append(this.canvas);
     this.installInput();
+    // On a touch screen the picture works like a trackpad and can be zoomed.
+    this.touchCtl = touch ? installTouch(this, (e) => this.send(T.input, e), this.on.bind(this)) : null;
   }
 
   connect(url) {
@@ -106,6 +111,7 @@ export class TurboViewer extends EventTarget {
     this.decoder = null;
     for (const off of this.cleanup) off();
     this.cleanup = [];
+    this.touchCtl?.disconnect();
     this.canvas.remove();
   }
 
@@ -114,7 +120,8 @@ export class TurboViewer extends EventTarget {
   }
 
   setScale(fit) {
-    this.canvas.classList.toggle('native', !fit);
+    // Touch screens always fit the picture, and zoom with a pinch.
+    this.canvas.classList.toggle('native', !fit && !touch);
   }
 
   applyQuality(q) {
@@ -127,6 +134,28 @@ export class TurboViewer extends EventTarget {
     for (const code of codes) this.send(T.input, { t: 'key', code, down: true });
     for (const code of [...codes].reverse()) this.send(T.input, { t: 'key', code, down: false });
     this.focus();
+  }
+
+  /** Presses one key while holding modifier keys (codes like 'MetaLeft'). */
+  pressKey(code, mods = []) {
+    this.sendCombo([...mods, code]);
+  }
+
+  /**
+   * Types text as key presses on a US keyboard (for a phone's on-screen keyboard), with any
+   * held modifiers. Returns the characters a US keyboard can't type.
+   */
+  typeText(text, mods = []) {
+    const skipped = [];
+    for (const ch of plainText(text)) {
+      const k = keyFor(ch);
+      if (!k) {
+        skipped.push(ch);
+        continue;
+      }
+      this.sendCombo([...mods, ...(k.shift ? ['ShiftLeft'] : []), k.code]);
+    }
+    return skipped;
   }
 
   emit(name, detail) {
@@ -220,6 +249,7 @@ export class TurboViewer extends EventTarget {
       this.canvas.width = frame.displayWidth;
       this.canvas.height = frame.displayHeight;
       this.opts.log(`turbo: picture is ${frame.displayWidth}x${frame.displayHeight}`);
+      this.emit('resize');
     }
     this.ctx.drawImage(frame, 0, 0);
     frame.close();

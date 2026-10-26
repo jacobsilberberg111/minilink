@@ -1,4 +1,5 @@
 mod config;
+#[cfg(desktop)]
 mod icons;
 mod net;
 mod remote;
@@ -20,9 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{Channel, InvokeResponseBody};
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+#[cfg(desktop)]
+use tauri::WindowEvent;
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, RwLock};
@@ -247,12 +252,23 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
+#[cfg(desktop)]
 fn window_visible(app: &AppHandle) -> bool {
     app.get_webview_window("main")
         .map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
         .unwrap_or(false)
 }
 
+/// On a phone the app only runs while it's on screen.
+#[cfg(mobile)]
+fn window_visible(_app: &AppHandle) -> bool {
+    true
+}
+
+#[cfg(mobile)]
+fn update_tray(_app: &AppHandle, _s: &Status) {}
+
+#[cfg(desktop)]
 fn update_tray(app: &AppHandle, s: &Status) {
     let Some(tray) = app.tray_by_id("main") else { return };
     let light = if !s.configured {
@@ -457,6 +473,7 @@ async fn monitor(app: AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -1354,16 +1371,21 @@ async fn fs_trash(st: State<'_, AppState>, path: String) -> CmdResult<()> {
 
 // ---------- app ----------
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Desktop only: one copy at a time, and starting at login.
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
-        ))
+        ));
+    let builder = builder
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let path = config::config_path(app.path().app_config_dir()?);
             let cfg = Config::load(&path);
@@ -1418,66 +1440,35 @@ pub fn run() {
             let tb = tauri::async_runtime::block_on(turbo::start(turbo_conn, turbo_log))?;
             *app.state::<AppState>().turbo_bridge.lock().unwrap() = Some((tb.port, tb.token));
 
-            let open = MenuItem::with_id(app, "open", "Open MiniLink", true, None::<&str>)?;
-            let screen = MenuItem::with_id(app, "screen", "View screen", true, None::<&str>)?;
-            let wake_item = MenuItem::with_id(app, "wake", "Wake Mac mini", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit MiniLink", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&open, &screen, &wake_item, &sep, &quit])?;
-            TrayIconBuilder::with_id("main")
-                .icon(icons::tray(icons::Light::Unknown))
-                .tooltip("MiniLink")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show_main(app),
-                    "screen" => {
-                        show_main(app);
-                        let _ = app.emit("navigate", "screen");
-                    }
-                    "wake" => {
-                        let app = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let st = app.state::<AppState>();
-                            let cfg = st.cfg();
-                            match net::wake(&cfg.mac_addresses, cfg.last_ip.as_deref()).await {
-                                Ok(_) => notify(&app, "Wake signal sent", "Give the Mac a few seconds to come back."),
-                                Err(e) => notify(&app, "Couldn't send wake signal", &e.to_string()),
-                            }
-                        });
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        show_main(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            #[cfg(desktop)]
+            setup_tray(app)?;
 
             tauri::async_runtime::spawn(monitor(app.handle().clone()));
 
+            #[cfg(desktop)]
             if !std::env::args().any(|a| a == "--minimized") {
                 if let Some(w) = app.get_webview_window("main") {
                     w.show()?;
                 }
             }
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                let st = app.state::<AppState>();
-                if st.cfg().close_to_tray {
-                    api.prevent_close();
-                    let _ = window.hide();
-                    if !st.told_about_tray.swap(true, Ordering::SeqCst) {
-                        notify(app, "MiniLink is still watching your Mac", "It's in the system tray. Right-click the icon to quit.");
-                    }
+        });
+    // Closing the window hides MiniLink to the tray (desktop only).
+    #[cfg(desktop)]
+    let builder = builder.on_window_event(|window, event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let app = window.app_handle();
+            let st = app.state::<AppState>();
+            if st.cfg().close_to_tray {
+                api.prevent_close();
+                let _ = window.hide();
+                if !st.told_about_tray.swap(true, Ordering::SeqCst) {
+                    notify(app, "MiniLink is still watching your Mac", "It's in the system tray. Right-click the icon to quit.");
                 }
             }
-        })
+        }
+    });
+    builder
         .invoke_handler(tauri::generate_handler![
             get_settings,
             get_status,
@@ -1527,4 +1518,47 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running MiniLink");
+}
+
+/// The tray icon and its menu (desktop only).
+#[cfg(desktop)]
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open MiniLink", true, None::<&str>)?;
+    let screen = MenuItem::with_id(app, "screen", "View screen", true, None::<&str>)?;
+    let wake_item = MenuItem::with_id(app, "wake", "Wake Mac mini", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit MiniLink", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&open, &screen, &wake_item, &sep, &quit])?;
+    TrayIconBuilder::with_id("main")
+        .icon(icons::tray(icons::Light::Unknown))
+        .tooltip("MiniLink")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "screen" => {
+                show_main(app);
+                let _ = app.emit("navigate", "screen");
+            }
+            "wake" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app.state::<AppState>();
+                    let cfg = st.cfg();
+                    match net::wake(&cfg.mac_addresses, cfg.last_ip.as_deref()).await {
+                        Ok(_) => notify(&app, "Wake signal sent", "Give the Mac a few seconds to come back."),
+                        Err(e) => notify(&app, "Couldn't send wake signal", &e.to_string()),
+                    }
+                });
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
 }

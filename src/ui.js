@@ -193,7 +193,10 @@ export function sparkline(values, { width = 220, height = 44, max, color = 'var(
   return svg;
 }
 
-/** Whether MiniLink itself is running on a Mac (such as a laptop reaching the Mac mini remotely). */
-export const onMac = /Mac/.test(navigator.platform || navigator.userAgent);
+/** Whether MiniLink itself runs on a touch screen (a phone or tablet). */
+export const touch = navigator.maxTouchPoints > 0 && matchMedia('(pointer: coarse)').matches;
+/** Whether MiniLink itself is running on a Mac (such as a laptop reaching the Mac mini remotely).
+ * An iPad also reports a Mac platform, so touch screens don't count. */
+export const onMac = /Mac/.test(navigator.platform || navigator.userAgent) && !touch;
 /** What to call the computer MiniLink runs on, in a sentence. */
-export const here = onMac ? 'this computer' : 'this PC';
+export const here = touch ? 'this phone' : onMac ? 'this computer' : 'this PC';

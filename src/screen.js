@@ -5,6 +5,8 @@ import { readText, writeText, macToPc } from './clipboard.js';
 import { enableVirtualDisplay, ensureVirtualDisplay } from './vdisplay.js';
 import { slog, logLines, clearLog, onLog } from './screenlog.js';
 import { TurboViewer, QUALITIES, CLOSE_UNREACHABLE } from './turbo.js';
+import { phoneKeyboard } from './phonekeys.js';
+import { keyFor, plainText } from './turbotouch.js';
 
 // X11 keysyms. macOS Screen Sharing treats Super as the Command key.
 const XK = {
@@ -95,6 +97,12 @@ function sendCombo(keys) {
   for (const s of syms) rfb.sendKey(s, null, true);
   for (const s of [...syms].reverse()) rfb.sendKey(s, null, false);
   rfb.focus();
+}
+
+/** Marks a toolbar control as desktop only (hidden on a phone, where space is short). */
+function deskOnly(el) {
+  el.classList.add('desk-only');
+  return el;
 }
 
 function toggle(label, key, onchange) {
@@ -530,6 +538,36 @@ async function checkLock() {
 }
 
 const SHIFTED = '~!@#$%^&*()_+{}|:"<>?';
+
+// Keys the phone keyboard bar sends, as X11 keysyms for Screen Sharing.
+const KEYSYM = {
+  Escape: 0xff1b, Tab: 0xff09, ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54,
+  Backspace: 0xff08, Enter: 0xff0d, Delete: 0xffff, MetaLeft: XK.Super_L, AltLeft: XK.Alt_L,
+  ControlLeft: XK.Control_L, ShiftLeft: XK.Shift_L,
+};
+
+/** The phone keyboard's way into whichever viewer is showing the Mac. */
+function keyTarget() {
+  if (turbo) return { pressKey: (code, mods) => turbo.pressKey(code, mods), typeText: (text, mods) => turbo.typeText(text, mods) };
+  if (!rfb) return null;
+  const tap = (sym, code, mods) => {
+    for (const m of mods) rfb.sendKey(KEYSYM[m], m, true);
+    rfb.sendKey(sym, code, true);
+    rfb.sendKey(sym, code, false);
+    for (const m of [...mods].reverse()) rfb.sendKey(KEYSYM[m], m, false);
+  };
+  return {
+    pressKey: (code, mods) => KEYSYM[code] && tap(KEYSYM[code], code, mods),
+    typeText: (text, mods) => {
+      for (const ch of plainText(text)) {
+        const cp = ch.codePointAt(0);
+        const sym = ch === '\n' ? KEYSYM.Enter : (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff) ? cp : 0x01000000 + cp;
+        tap(sym, keyFor(ch)?.code ?? null, keyFor(ch)?.shift ? [...mods, 'ShiftLeft'] : mods);
+      }
+      return [];
+    },
+  };
+}
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
 /** Types text as key presses, the way a keyboard would. */
@@ -962,6 +1000,7 @@ export function mountScreen(el) {
   });
   r.turboQuality = h('label.quality', h('span.small.muted', 'Quality'), turboSelect);
   r.turboStats = h('span.small.muted.turbo-stats');
+  r.phoneKbd = phoneKeyboard(keyTarget);
   const turboToggle = toggle('Turbo', 'turbo', () => {
     updateModeUI();
     if (rfb || turbo || wantConnected) reconnectFresh();
@@ -988,10 +1027,11 @@ export function mountScreen(el) {
         r.connectBtn,
         h('div.tb-sep'),
         turboToggle,
-        toggle('Fit to window', 'scale', (v) => { if (rfb) { rfb.scaleViewport = v; rfb.clipViewport = !v; } turbo?.setScale(v); }),
-        toggle('Ctrl = ⌘', 'ctrlAsCmd'),
-        toggle('Sync clipboard', 'syncClipboard'),
-        h('div.tb-sep'),
+        r.phoneKbd.button,
+        deskOnly(toggle('Fit to window', 'scale', (v) => { if (rfb) { rfb.scaleViewport = v; rfb.clipViewport = !v; } turbo?.setScale(v); })),
+        deskOnly(toggle('Ctrl = ⌘', 'ctrlAsCmd')),
+        deskOnly(toggle('Sync clipboard', 'syncClipboard')),
+        h('div.tb-sep.desk-only'),
         dropdown([icon('keyboard', 14), 'Keys'], [
           h('button.menu-item', { onclick: () => wakeDisplay(true) }, h('span', 'Wake display'), icon('sun', 14)),
           h('button.menu-item', { onclick: restartScreenSharing }, h('span', 'Restart Screen Sharing'), icon('restart', 14)),
@@ -1010,12 +1050,12 @@ export function mountScreen(el) {
         r.vncQuality,
         r.turboQuality,
         r.turboStats,
-        r.logBtn,
+        deskOnly(r.logBtn),
         onMac ? h('button.btn.sm', { title: 'Open the Mac in Apple’s Screen Sharing app, the smoothest viewer on a Mac', onclick: openScreenSharingApp }, icon('screen', 14), 'Screen Sharing app') : null,
-        h('button.btn.sm.icon-only', { title: 'Full screen (F11)', onclick: toggleFullscreen }, icon('maximize', 14)),
+        h('button.btn.sm.icon-only.desk-only', { title: 'Full screen (F11)', onclick: toggleFullscreen }, icon('maximize', 14)),
       ),
     ),
-    h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint, r.lockHint, r.inputHint, r.logPanel),
+    h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint, r.lockHint, r.inputHint, r.logPanel, r.phoneKbd.bar),
   );
   updateModeUI();
   setState('idle');

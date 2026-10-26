@@ -1,5 +1,5 @@
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as autostartEnabled } from '@tauri-apps/plugin-autostart';
-import { h, icon, toast, confirm, onMac, here } from './ui.js';
+import { h, icon, toast, confirm, onMac, here, touch } from './ui.js';
 import { invoke, loadSettings, store } from './store.js';
 import { virtualDisplayCard } from './vdisplay.js';
 import { turboCard } from './turbocard.js';
@@ -56,13 +56,14 @@ export function mountSettings(el) {
         h('button.btn.danger.sm', { onclick: forget }, icon('trash', 14), 'Forget this Mac'),
       ),
       h('div.card',
-        h('div.card-head', h('h2', onMac ? 'This computer' : 'This PC')),
-        toggleRow(onMac ? 'Start at login' : 'Start with Windows', `Launch minimized to the ${onMac ? 'menu bar' : 'tray'} when you sign in, so MiniLink is always watching.`, r.autostart),
-        toggleRow('Keep running when closed', 'Closing the window hides it to the tray instead of quitting.', r.tray),
+        h('div.card-head', h('h2', touch ? 'This phone' : onMac ? 'This computer' : 'This PC')),
+        // A phone app doesn't start at login or hide to a tray.
+        touch ? null : toggleRow(onMac ? 'Start at login' : 'Start with Windows', `Launch minimized to the ${onMac ? 'menu bar' : 'tray'} when you sign in, so MiniLink is always watching.`, r.autostart),
+        touch ? null : toggleRow('Keep running when closed', 'Closing the window hides it to the tray instead of quitting.', r.tray),
         toggleRow('Notifications', 'Tell me when the Mac goes offline, comes back, or runs low on space.', r.notify),
-        h('div.divider'),
-        h('div.setting-title', 'Command-line setup script'),
-        h('div.setting-detail', h('span', 'Prefer the Mac’s Terminal? Run the bundled ', h('code', 'mac/setup-mac.sh'), ' on the Mac to turn on sharing and always-on power settings in one go.')),
+        touch ? null : h('div.divider'),
+        touch ? null : h('div.setting-title', 'Command-line setup script'),
+        touch ? null : h('div.setting-detail', h('span', 'Prefer the Mac’s Terminal? Run the bundled ', h('code', 'mac/setup-mac.sh'), ' on the Mac to turn on sharing and always-on power settings in one go.')),
       ),
       r.remote,
       r.turbo,
@@ -83,7 +84,9 @@ export async function showSettings() {
   const st = store.status;
   r.tray.checked = s.close_to_tray;
   r.notify.checked = s.notifications;
-  try { r.autostart.checked = await autostartEnabled(); } catch { r.autostart.checked = false; }
+  if (!touch) {
+    try { r.autostart.checked = await autostartEnabled(); } catch { r.autostart.checked = false; }
+  }
   const row = (k, v) => [h('dt', k), h('dd', v || '—')];
   r.conn.replaceChildren(
     ...row('Address', s.host),

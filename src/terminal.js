@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Channel } from '@tauri-apps/api/core';
-import { h, icon, toast, here, onMac } from './ui.js';
+import { h, icon, toast, here, onMac, touch } from './ui.js';
 import { invoke, listen, store, subscribe } from './store.js';
 import { readText, writeText, pcToMac, macToPc } from './clipboard.js';
 
@@ -125,8 +125,8 @@ export function mountTerminal(el) {
         h('button.btn.sm', { title: `Copy the selected text to ${here} (Ctrl+C with text selected, or right-click a selection)`, onclick: () => copySelection() }, icon('copy', 14), 'Copy'),
         h('button.btn.sm', { title: `Paste the clipboard on ${here} into the terminal (Ctrl+V, or right-click)`, onclick: pasteFromPc }, icon('clipboard', 14), 'Paste'),
         h('div.tb-sep'),
-        h('button.btn.sm', { title: `Put the clipboard on ${here} on the Mac’s clipboard, ready for ⌘V or pbpaste`, onclick: pcToMac }, icon('upload', 14), `${onMac ? 'Here' : 'PC'} → Mac`),
-        h('button.btn.sm', { title: `Bring the Mac’s clipboard (⌘C or pbcopy) to ${here}`, onclick: macToPc }, icon('download', 14), `Mac → ${onMac ? 'here' : 'PC'}`),
+        h('button.btn.sm', { title: `Put the clipboard on ${here} on the Mac’s clipboard, ready for ⌘V or pbpaste`, onclick: pcToMac }, icon('upload', 14), `${onMac || touch ? 'Here' : 'PC'} → Mac`),
+        h('button.btn.sm', { title: `Bring the Mac’s clipboard (⌘C or pbcopy) to ${here}`, onclick: macToPc }, icon('download', 14), `Mac → ${onMac || touch ? 'here' : 'PC'}`),
         h('div.tb-sep'),
         h('button.btn.sm', { onclick: restart }, icon('plus', 14), 'New session'),
       ),

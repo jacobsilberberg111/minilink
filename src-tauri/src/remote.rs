@@ -310,6 +310,9 @@ impl Local {
 
 /// A name for this device on the Mac's paired list.
 pub fn device_name() -> String {
+    if cfg!(target_os = "ios") {
+        return "MiniLink on iPhone".into();
+    }
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
