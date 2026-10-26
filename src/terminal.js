@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Channel } from '@tauri-apps/api/core';
-import { h, icon, toast } from './ui.js';
+import { h, icon, toast, here, onMac } from './ui.js';
 import { invoke, listen, store, subscribe } from './store.js';
 import { readText, writeText, pcToMac, macToPc } from './clipboard.js';
 
@@ -83,7 +83,7 @@ async function copySelection(quiet = false) {
   }
   try {
     await writeText(sel);
-    if (!quiet) toast('Copied to the PC clipboard', 'success');
+    if (!quiet) toast(`Copied to the clipboard on ${here}`, 'success');
   } catch (e) {
     toast(`Couldn’t copy: ${e}`, 'error');
   }
@@ -95,9 +95,9 @@ async function pasteFromPc() {
   try {
     const text = await readText();
     if (text) term.paste(text);
-    else toast('The PC clipboard is empty', 'info');
+    else toast(`The clipboard on ${here} is empty`, 'info');
   } catch {
-    toast('The PC clipboard doesn’t hold any text', 'info');
+    toast(`The clipboard on ${here} doesn’t hold any text`, 'info');
   }
   term.focus();
 }
@@ -122,11 +122,11 @@ export function mountTerminal(el) {
       h('div.toolbar',
         r.status,
         h('div.tb-sep'),
-        h('button.btn.sm', { title: 'Copy the selected text to this PC (Ctrl+C with text selected, or right-click a selection)', onclick: () => copySelection() }, icon('copy', 14), 'Copy'),
-        h('button.btn.sm', { title: 'Paste this PC’s clipboard into the terminal (Ctrl+V, or right-click)', onclick: pasteFromPc }, icon('clipboard', 14), 'Paste'),
+        h('button.btn.sm', { title: `Copy the selected text to ${here} (Ctrl+C with text selected, or right-click a selection)`, onclick: () => copySelection() }, icon('copy', 14), 'Copy'),
+        h('button.btn.sm', { title: `Paste the clipboard on ${here} into the terminal (Ctrl+V, or right-click)`, onclick: pasteFromPc }, icon('clipboard', 14), 'Paste'),
         h('div.tb-sep'),
-        h('button.btn.sm', { title: 'Put this PC’s clipboard on the Mac’s clipboard, ready for ⌘V or pbpaste', onclick: pcToMac }, icon('upload', 14), 'PC → Mac'),
-        h('button.btn.sm', { title: 'Bring the Mac’s clipboard (⌘C or pbcopy) to this PC', onclick: macToPc }, icon('download', 14), 'Mac → PC'),
+        h('button.btn.sm', { title: `Put the clipboard on ${here} on the Mac’s clipboard, ready for ⌘V or pbpaste`, onclick: pcToMac }, icon('upload', 14), `${onMac ? 'Here' : 'PC'} → Mac`),
+        h('button.btn.sm', { title: `Bring the Mac’s clipboard (⌘C or pbcopy) to ${here}`, onclick: macToPc }, icon('download', 14), `Mac → ${onMac ? 'here' : 'PC'}`),
         h('div.tb-sep'),
         h('button.btn.sm', { onclick: restart }, icon('plus', 14), 'New session'),
       ),

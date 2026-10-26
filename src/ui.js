@@ -192,3 +192,8 @@ export function sparkline(values, { width = 220, height = 44, max, color = 'var(
   svg.innerHTML = `<path d="${area}" fill="${color}" fill-opacity="0.12"/><path d="${line}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
   return svg;
 }
+
+/** Whether MiniLink itself is running on a Mac (such as a laptop reaching the Mac mini remotely). */
+export const onMac = /Mac/.test(navigator.platform || navigator.userAgent);
+/** What to call the computer MiniLink runs on, in a sentence. */
+export const here = onMac ? 'this computer' : 'this PC';

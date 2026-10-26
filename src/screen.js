@@ -1,5 +1,5 @@
 import RFB from '@novnc/novnc';
-import { h, icon, toast } from './ui.js';
+import { h, icon, toast, onMac, here } from './ui.js';
 import { invoke, listen, store, subscribe } from './store.js';
 import { readText, writeText, macToPc } from './clipboard.js';
 import { enableVirtualDisplay, ensureVirtualDisplay } from './vdisplay.js';
@@ -45,7 +45,7 @@ const FORMATS = [
 const FORMAT_FALLBACK = false;
 
 const PREFS_KEY = 'minilink.screen';
-const prefs = Object.assign({ scale: true, ctrlAsCmd: true, quality: 6, syncClipboard: true, format: 'auto', turbo: false, turboQuality: 'balanced' }, safeLoad());
+const prefs = Object.assign({ scale: true, ctrlAsCmd: !onMac, quality: 6, syncClipboard: true, format: 'auto', turbo: false, turboQuality: 'balanced' }, safeLoad());
 
 function safeLoad() {
   try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'); } catch { return {}; }
@@ -861,7 +861,7 @@ async function syncClipboardToMac(force = false) {
   } else {
     rfb?.clipboardPasteFrom(text);
   }
-  if (force) toast('PC clipboard copied to the Mac. Press ⌘V there to paste.', 'success');
+  if (force) toast(`Clipboard on ${here} copied to the Mac. Press ⌘V there to paste.`, 'success');
 }
 
 async function pullClipboardFromMac() {
@@ -1003,8 +1003,8 @@ export function mountScreen(el) {
           ),
         ]),
         dropdown([icon('clipboard', 14), 'Clipboard'], [
-          h('button.menu-item', { onclick: () => syncClipboardToMac(true) }, icon('upload', 14), 'Send PC clipboard to Mac'),
-          h('button.menu-item', { onclick: pullClipboardFromMac }, icon('download', 14), 'Copy Mac clipboard to PC'),
+          h('button.menu-item', { onclick: () => syncClipboardToMac(true) }, icon('upload', 14), `Send the clipboard on ${here} to the Mac`),
+          h('button.menu-item', { onclick: pullClipboardFromMac }, icon('download', 14), `Copy the Mac clipboard to ${here}`),
         ]),
         FORMAT_FALLBACK ? h('label.quality', h('span.small.muted', 'Format'), r.formatSelect) : null,
         r.vncQuality,

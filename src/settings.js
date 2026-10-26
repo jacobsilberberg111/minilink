@@ -1,5 +1,5 @@
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as autostartEnabled } from '@tauri-apps/plugin-autostart';
-import { h, icon, toast, confirm } from './ui.js';
+import { h, icon, toast, confirm, onMac, here } from './ui.js';
 import { invoke, loadSettings, store } from './store.js';
 import { virtualDisplayCard } from './vdisplay.js';
 import { turboCard } from './turbocard.js';
@@ -26,7 +26,7 @@ export function mountSettings(el) {
     try {
       if (r.autostart.checked) await enableAutostart();
       else await disableAutostart();
-      toast(r.autostart.checked ? 'MiniLink will start with Windows (minimized to the tray)' : 'MiniLink won’t start with Windows', 'success');
+      toast(r.autostart.checked ? `MiniLink will start when you sign in (minimized to the ${onMac ? 'menu bar' : 'tray'})` : 'MiniLink won’t start when you sign in', 'success');
     } catch (e) {
       toast(String(e), 'error');
       r.autostart.checked = !r.autostart.checked;
@@ -56,8 +56,8 @@ export function mountSettings(el) {
         h('button.btn.danger.sm', { onclick: forget }, icon('trash', 14), 'Forget this Mac'),
       ),
       h('div.card',
-        h('div.card-head', h('h2', 'This PC')),
-        toggleRow('Start with Windows', 'Launch minimized to the tray when you sign in, so MiniLink is always watching.', r.autostart),
+        h('div.card-head', h('h2', onMac ? 'This computer' : 'This PC')),
+        toggleRow(onMac ? 'Start at login' : 'Start with Windows', `Launch minimized to the ${onMac ? 'menu bar' : 'tray'} when you sign in, so MiniLink is always watching.`, r.autostart),
         toggleRow('Keep running when closed', 'Closing the window hides it to the tray instead of quitting.', r.tray),
         toggleRow('Notifications', 'Tell me when the Mac goes offline, comes back, or runs low on space.', r.notify),
         h('div.divider'),
@@ -72,7 +72,7 @@ export function mountSettings(el) {
 }
 
 async function forget() {
-  if (!(await confirm('Forget this Mac?', 'MiniLink will delete the saved address, username and password from this PC. Nothing changes on the Mac.', 'Forget', true))) return;
+  if (!(await confirm('Forget this Mac?', `MiniLink will delete the saved address, username and password from ${here}. Nothing changes on the Mac.`, 'Forget', true))) return;
   await invoke('forget');
   await loadSettings();
   location.hash = '#setup';
@@ -89,7 +89,7 @@ export async function showSettings() {
     ...row('Address', s.host),
     ...row('Last IP', s.last_ip),
     ...row('Username', s.username),
-    ...row('Password', s.has_password ? (s.remember_password ? 'Saved in Windows Credential Manager' : 'Kept in memory until you quit') : 'Not set'),
+    ...row('Password', s.has_password ? (s.remember_password ? (onMac ? 'Saved in your Keychain' : 'Saved in Windows Credential Manager') : 'Kept in memory until you quit') : 'Not set'),
     ...row('SSH', st?.ssh_connected ? 'Connected' : st?.ssh_port_open ? 'Available' : 'Not reachable'),
     ...row('Screen Sharing', st?.vnc_port_open ? 'Available' : 'Not reachable'),
   );

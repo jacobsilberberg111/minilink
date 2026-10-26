@@ -1,7 +1,7 @@
-// Moves text between this PC's clipboard and the Mac's (pbcopy / pbpaste over SSH).
+// Moves text between this computer's clipboard and the Mac's (pbcopy / pbpaste over SSH).
 
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { toast } from './ui.js';
+import { here, onMac, toast } from './ui.js';
 import { invoke } from './store.js';
 
 export { readText, writeText };
@@ -11,7 +11,7 @@ export async function pcToMac() {
   let text = '';
   try { text = await readText(); } catch { /* nothing usable on the clipboard */ }
   if (!text) {
-    toast('The PC clipboard is empty, or holds something that isn’t text', 'info');
+    toast(`The ${onMac ? 'clipboard here' : 'PC clipboard'} is empty, or holds something that isn’t text`, 'info');
     return null;
   }
   try {
@@ -33,7 +33,7 @@ export async function macToPc() {
       return null;
     }
     await writeText(text);
-    toast('Mac clipboard copied to this PC. Paste it with Ctrl+V.', 'success');
+    toast(`Mac clipboard copied to ${here}. Paste it with ${onMac ? '⌘V' : 'Ctrl+V'}.`, 'success');
     return text;
   } catch (e) {
     toast(`Couldn’t read the Mac’s clipboard: ${e}`, 'error');
