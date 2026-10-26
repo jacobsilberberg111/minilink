@@ -49,3 +49,13 @@ export function macName() {
   const s = store.status;
   return s?.stats?.name || s?.display_name || store.settings?.host?.replace(/\.local$/, '') || 'Mac mini';
 }
+
+/**
+ * " · remote, 23 ms" when the Mac is reached through remote access, else "". `short` leaves out
+ * the details, for the sidebar.
+ */
+export function remoteNote(s, short = false) {
+  if (s?.via !== 'direct' && s?.via !== 'relay') return '';
+  if (short) return s.via === 'relay' ? ' · remote (relay)' : ' · remote';
+  return ` · remote, ${s.via === 'relay' ? 'relayed, ' : ''}${s.rtt_ms} ms`;
+}

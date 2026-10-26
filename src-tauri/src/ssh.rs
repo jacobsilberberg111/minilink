@@ -6,6 +6,7 @@ use russh_sftp::client::SftpSession;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Why a connection attempt failed, so the UI can say something useful.
@@ -82,11 +83,33 @@ impl ExecOutput {
     }
 }
 
+/// How a connection reaches the Mac.
+pub enum Via {
+    /// Straight to the Mac on this network.
+    Lan,
+    /// Through MiniLink's link (remote access), from anywhere. Holding the link connection keeps
+    /// it open for as long as this SSH session lives.
+    Link(minilink_link::Connection),
+}
+
 pub struct SshConn {
     handle: client::Handle<Handler>,
     sftp: AsyncMutex<Option<Arc<SftpSession>>>,
     pub fingerprint: String,
+    pub via: Via,
 }
+
+fn ssh_config() -> Arc<client::Config> {
+    Arc::new(client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 3,
+        nodelay: true,
+        ..Default::default()
+    })
+}
+
+type Connected = Result<Result<client::Handle<Handler>, russh::Error>, tokio::time::error::Elapsed>;
 
 impl SshConn {
     pub async fn connect(
@@ -95,18 +118,39 @@ impl SshConn {
         password: &str,
         expected_key: Option<String>,
     ) -> Result<SshConn, ConnectError> {
-        let config = Arc::new(client::Config {
-            inactivity_timeout: None,
-            keepalive_interval: Some(Duration::from_secs(10)),
-            keepalive_max: 3,
-            nodelay: true,
-            ..Default::default()
-        });
         let check = Arc::new(Mutex::new(KeyCheck::default()));
         let handler = Handler { expected: expected_key, check: check.clone() };
-
         let connected =
-            tokio::time::timeout(Duration::from_secs(10), client::connect(config, addr, handler)).await;
+            tokio::time::timeout(Duration::from_secs(10), client::connect(ssh_config(), addr, handler)).await;
+        Self::finish(connected, check, user, password, Via::Lan).await
+    }
+
+    /// Connects over an already open stream, such as one through the link.
+    pub async fn connect_stream<S>(
+        stream: S,
+        user: &str,
+        password: &str,
+        expected_key: Option<String>,
+        via: Via,
+    ) -> Result<SshConn, ConnectError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let check = Arc::new(Mutex::new(KeyCheck::default()));
+        let handler = Handler { expected: expected_key, check: check.clone() };
+        let connected =
+            tokio::time::timeout(Duration::from_secs(20), client::connect_stream(ssh_config(), stream, handler)).await;
+        Self::finish(connected, check, user, password, via).await
+    }
+
+    /// Checks the host key and signs in.
+    async fn finish(
+        connected: Connected,
+        check: Arc<Mutex<KeyCheck>>,
+        user: &str,
+        password: &str,
+        via: Via,
+    ) -> Result<SshConn, ConnectError> {
         let mut handle = match connected {
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
@@ -160,7 +204,20 @@ impl SshConn {
             }
         }
 
-        Ok(SshConn { handle, sftp: AsyncMutex::new(None), fingerprint })
+        Ok(SshConn { handle, sftp: AsyncMutex::new(None), fingerprint, via })
+    }
+
+    /// For a connection through the link: whether it currently goes through a relay (rather than
+    /// directly), and its round-trip time. None on the local network.
+    pub fn link_path(&self) -> Option<(bool, Duration)> {
+        match &self.via {
+            Via::Lan => None,
+            Via::Link(conn) => Some(minilink_link::client::describe(conn)),
+        }
+    }
+
+    pub fn is_link(&self) -> bool {
+        matches!(self.via, Via::Link(_))
     }
 
     pub fn is_closed(&self) -> bool {

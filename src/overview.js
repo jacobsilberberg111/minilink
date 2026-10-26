@@ -1,5 +1,5 @@
 import { h, icon, bytes, rate, duration, ago, toast, confirm, sparkline } from './ui.js';
-import { invoke, store, subscribe, macName } from './store.js';
+import { invoke, store, subscribe, macName, remoteNote } from './store.js';
 
 let r = {};
 let busy = false;
@@ -186,7 +186,7 @@ function update(s) {
   const online = s.online;
   r.pill.className = 'pill ' + (online ? 'ok' : s.configured ? 'bad' : '');
   r.pill.querySelector('.pill-text').textContent = online
-    ? (st ? `Online · up ${duration(st.uptime_secs)}` : 'Online')
+    ? `${st ? `Online · up ${duration(st.uptime_secs)}` : 'Online'}${remoteNote(s)}`
     : 'Offline';
   r.wakeBtn.hidden = online;
   r.screenBtn.hidden = !online;

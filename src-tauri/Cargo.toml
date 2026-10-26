@@ -26,7 +26,8 @@ russh-sftp = "3"
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
 mdns-sd = "0.21"
-keyring = { version = "3", features = ["windows-native"] }
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+minilink-link = { path = "../link" }
 anyhow = "1"
 rand = "0.9"
 sha2 = "0.10"

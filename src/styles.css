@@ -440,3 +440,13 @@ dialog#modal::backdrop { background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(
 .turbo-canvas.native { width: auto; height: auto; max-width: none; object-fit: none; margin: auto; }
 .vnc-host:has(.turbo-canvas.native) { overflow: auto; }
 .turbo-stats { font-variant-numeric: tabular-nums; min-width: 92px; }
+
+/* Remote access */
+.remote-devices { margin-top: 14px; display: grid; gap: 8px; }
+.remote-id { font-family: "Cascadia Mono", Consolas, monospace; margin-top: 2px; }
+.remote-device { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
+.remote-invite { margin-top: 14px; display: grid; gap: 10px; }
+.remote-invite .input { max-width: 260px; }
+.remote-ticket { white-space: pre-wrap; word-break: break-all; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 10px; user-select: all; }
+.invite-input { resize: vertical; word-break: break-all; }
+.mode-link { margin-top: 12px; justify-self: start; }

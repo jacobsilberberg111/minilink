@@ -1,0 +1,26 @@
+[package]
+name = "minilink-link"
+version = "0.1.0"
+description = "MiniLink's private link: reach the Mac from anywhere, without opening ports"
+edition = "2021"
+
+[lib]
+name = "minilink_link"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minilink-link"
+path = "src/main.rs"
+
+[dependencies]
+iroh = "1.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+rand = "0.9"
+sha2 = "0.10"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+strip = true

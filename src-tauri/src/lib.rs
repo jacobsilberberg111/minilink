@@ -1,6 +1,7 @@
 mod config;
 mod icons;
 mod net;
+mod remote;
 mod ssh;
 mod stats;
 mod turbo;
@@ -56,6 +57,10 @@ pub struct Status {
     /// When `online` last flipped.
     pub since: u64,
     pub checked_at: u64,
+    /// How the SSH session reaches the Mac: "lan", or through remote access "direct" / "relay".
+    pub via: Option<String>,
+    /// Round trip to the Mac through remote access, in milliseconds.
+    pub rtt_ms: Option<u64>,
 }
 
 pub struct AppState {
@@ -72,6 +77,8 @@ pub struct AppState {
     connect_lock: tokio::sync::Mutex<()>,
     bridge: Mutex<Option<(u16, String)>>,
     turbo_bridge: Mutex<Option<(u16, String)>>,
+    /// This device's end of remote access.
+    remote: remote::Local,
     terms: Mutex<HashMap<u32, Arc<ChannelWriteHalf<Msg>>>>,
     next_id: AtomicU32,
     told_about_tray: AtomicBool,
@@ -121,7 +128,8 @@ fn kind_str(k: FailKind) -> &'static str {
     }
 }
 
-/// Opens (or reuses) the SSH connection to the Mac.
+/// Opens (or reuses) the SSH connection to the Mac: directly when it's on this network, otherwise
+/// through remote access if that's set up.
 async fn establish(st: &AppState) -> Result<Arc<SshConn>, ConnectError> {
     let _guard = st.connect_lock.lock().await;
     if let Some(c) = st.ssh.read().await.as_ref() {
@@ -134,24 +142,60 @@ async fn establish(st: &AppState) -> Result<Arc<SshConn>, ConnectError> {
         kind: FailKind::Auth,
         message: "Enter your Mac password to connect.".into(),
     })?;
-    let addr = net::resolve(&cfg.host, cfg.ssh_port, cfg.last_ip.as_deref())
-        .await
-        .ok_or_else(|| ConnectError {
-            kind: FailKind::Network,
-            message: format!("Couldn't find \"{}\" on your network.", cfg.host),
-        })?;
-    let conn = SshConn::connect(addr, &cfg.username, &password, cfg.host_key.clone()).await?;
+    let conn = match connect_lan(st, &cfg, &password).await {
+        Ok(conn) => conn,
+        // Away from home. (A host key mismatch on the local network may just be another machine
+        // at the Mac's old address, so the link gets a say there too.)
+        Err(e) if cfg.link_agent.is_some() && e.kind != FailKind::Auth => connect_link(st, &cfg, &password).await?,
+        Err(e) => return Err(e),
+    };
     st.update_cfg(|c| {
         if c.host_key.is_none() {
             c.host_key = Some(conn.fingerprint.clone());
         }
-        c.last_ip = Some(addr.ip().to_string());
     });
-    *st.resolved.lock().unwrap() = Some(addr.ip());
     *st.blocked.lock().unwrap() = None;
     let conn = Arc::new(conn);
     *st.ssh.write().await = Some(conn.clone());
     Ok(conn)
+}
+
+/// For testing remote access from home: act as if the Mac weren't on this network. (Pair with
+/// MINILINK_LINK_RELAY_ONLY to also keep the link from connecting directly.)
+fn force_remote() -> bool {
+    std::env::var_os("MINILINK_FORCE_REMOTE").is_some()
+}
+
+async fn connect_lan(st: &AppState, cfg: &Config, password: &str) -> Result<SshConn, ConnectError> {
+    let not_found = || ConnectError {
+        kind: FailKind::Network,
+        message: format!("Couldn't find \"{}\" on your network.", cfg.host),
+    };
+    if cfg.host.is_empty() || force_remote() {
+        return Err(not_found());
+    }
+    let addr = net::resolve(&cfg.host, cfg.ssh_port, cfg.last_ip.as_deref()).await.ok_or_else(not_found)?;
+    // With remote access to fall back on, check quickly instead of waiting out a connection timeout.
+    if cfg.link_agent.is_some() && !net::port_open(addr.ip(), addr.port()).await {
+        return Err(not_found());
+    }
+    let conn = SshConn::connect(addr, &cfg.username, password, cfg.host_key.clone()).await?;
+    st.update_cfg(|c| c.last_ip = Some(addr.ip().to_string()));
+    *st.resolved.lock().unwrap() = Some(addr.ip());
+    Ok(conn)
+}
+
+/// Connects through MiniLink's link to the Mac's SSH, from anywhere.
+async fn connect_link(st: &AppState, cfg: &Config, password: &str) -> Result<SshConn, ConnectError> {
+    let network = |e: anyhow::Error| ConnectError { kind: FailKind::Network, message: format!("{e:#}") };
+    let agent: minilink_link::EndpointId = cfg.link_agent.as_deref().unwrap_or_default().parse().map_err(|_| ConnectError {
+        kind: FailKind::Network,
+        message: "The saved remote access details are damaged. Set up remote access again.".into(),
+    })?;
+    let link = st.remote.link().await.map_err(network)?;
+    let conn = link.connect(agent).await.map_err(network)?;
+    let stream = minilink_link::client::open_tcp(&conn, 22).await.map_err(network)?;
+    SshConn::connect_stream(stream, &cfg.username, password, cfg.host_key.clone(), ssh::Via::Link(conn)).await
 }
 
 async fn collect_stats(st: &AppState, conn: &SshConn) -> anyhow::Result<stats::Stats> {
@@ -265,10 +309,16 @@ async fn monitor(app: AppHandle) {
         };
 
         if s.configured {
-            let addr = net::resolve(&cfg.host, cfg.ssh_port, cfg.last_ip.as_deref()).await;
+            let on_link = st.ssh.read().await.as_ref().is_some_and(|c| c.is_link() && !c.is_closed());
+            let addr = if cfg.host.is_empty() || force_remote() {
+                None
+            } else {
+                net::resolve(&cfg.host, cfg.ssh_port, cfg.last_ip.as_deref()).await
+            };
             if let Some(a) = addr {
+                // An open screen session shows Screen Sharing is up, unless it's going through the link.
                 let check_vnc = async {
-                    vnc::active_sessions() > 0 || net::port_open(a.ip(), cfg.vnc_port).await
+                    (!on_link && vnc::active_sessions() > 0) || net::port_open(a.ip(), cfg.vnc_port).await
                 };
                 let (ssh_open, vnc_open) = tokio::join!(net::port_open(a.ip(), cfg.ssh_port), check_vnc);
                 s.ssh_port_open = ssh_open;
@@ -278,7 +328,36 @@ async fn monitor(app: AppHandle) {
                     s.ip = Some(a.ip().to_string());
                 }
             }
-            let reachable = s.ssh_port_open || s.vnc_port_open;
+            let lan = s.ssh_port_open || s.vnc_port_open;
+            // Remote access is for when the Mac isn't on this network; once it is, go back to direct.
+            if lan && on_link {
+                st.drop_conn().await;
+            }
+            let mut via_link = false;
+            if !lan && cfg.link_agent.is_some() {
+                let blocked = st.blocked.lock().unwrap().clone();
+                if let Some((kind, msg)) = blocked {
+                    s.error = Some(msg);
+                    s.error_kind = Some(kind_str(kind).into());
+                } else if has_password {
+                    match establish(&st).await {
+                        Ok(c) => via_link = c.is_link(),
+                        Err(e) => {
+                            if e.kind != FailKind::Network {
+                                *st.blocked.lock().unwrap() = Some((e.kind, e.message.clone()));
+                            }
+                            s.error = Some(e.message);
+                            s.error_kind = Some(kind_str(e.kind).into());
+                        }
+                    }
+                }
+            }
+            if via_link {
+                // Both go through the SSH session.
+                s.ssh_port_open = true;
+                s.vnc_port_open = true;
+            }
+            let reachable = lan || via_link;
             misses = if reachable { 0 } else { misses + 1 };
             // Require two misses in a row before calling it offline, so one dropped probe doesn't alarm.
             s.online = reachable || (prev_online == Some(true) && misses < 2);
@@ -321,6 +400,15 @@ async fn monitor(app: AppHandle) {
                 st.drop_conn().await;
             }
             s.ssh_connected = st.ssh.read().await.as_ref().is_some_and(|c| !c.is_closed());
+            if let Some(c) = st.ssh.read().await.as_ref().filter(|c| !c.is_closed()) {
+                match c.link_path() {
+                    Some((relayed, rtt)) => {
+                        s.via = Some(if relayed { "relay" } else { "direct" }.into());
+                        s.rtt_ms = Some(rtt.as_millis() as u64);
+                    }
+                    None => s.via = Some("lan".into()),
+                }
+            }
 
             if let Some(prev) = prev_online {
                 if prev != s.online {
@@ -389,6 +477,8 @@ struct Settings {
     host_key: Option<String>,
     mac_addresses: Vec<String>,
     last_ip: Option<String>,
+    /// The Mac's remote access id, when this device is set up for it.
+    link_agent: Option<String>,
 }
 
 #[tauri::command]
@@ -404,6 +494,7 @@ fn get_settings(st: State<'_, AppState>) -> Settings {
         host_key: c.host_key,
         mac_addresses: c.mac_addresses,
         last_ip: c.last_ip,
+        link_agent: c.link_agent,
     }
 }
 
@@ -454,6 +545,7 @@ async fn connect(
             c.mac_addresses.clear();
             c.last_ip = None;
             c.display_name = None;
+            c.link_agent = None;
         }
         if ip.is_some() {
             c.last_ip = ip.clone();
@@ -463,6 +555,11 @@ async fn connect(
         c.remember_password = remember;
     });
     *st.resolved.lock().unwrap() = None;
+    Ok(save_login_and_connect(&st, password, remember).await)
+}
+
+/// Keeps the password (saving it if asked), then connects so the user gets immediate feedback.
+async fn save_login_and_connect(st: &AppState, password: String, remember: bool) -> ConnectResult {
     *st.password.lock().unwrap() = Some(password.clone());
     *st.blocked.lock().unwrap() = None;
 
@@ -475,7 +572,7 @@ async fn connect(
         cfg.delete_password();
     }
 
-    let result = match establish(&st).await {
+    let result = match establish(st).await {
         Ok(_) => ConnectResult { ok: true, kind: None, message: None },
         Err(e) => {
             if e.kind != FailKind::Network {
@@ -485,7 +582,7 @@ async fn connect(
         }
     };
     st.poke.notify_one();
-    Ok(result)
+    result
 }
 
 #[tauri::command]
@@ -542,12 +639,17 @@ async fn vnc_info(st: State<'_, AppState>) -> CmdResult<VncInfo> {
     if !cfg.is_configured() {
         return Err("Set up your Mac first.".into());
     }
-    if let Some(a) = net::resolve(&cfg.host, cfg.vnc_port, cfg.last_ip.as_deref()).await {
-        *st.resolved.lock().unwrap() = Some(a.ip());
-    }
-    let reachable = match st.target(cfg.vnc_port) {
-        Some(a) => net::port_open(a.ip(), a.port()).await,
-        None => false,
+    // Through remote access the screen goes through the SSH session; otherwise check the Mac
+    // answers on this network.
+    let on_link = st.ssh.read().await.as_ref().is_some_and(|c| c.is_link() && !c.is_closed());
+    let reachable = on_link || {
+        if let Some(a) = net::resolve(&cfg.host, cfg.vnc_port, cfg.last_ip.as_deref()).await {
+            *st.resolved.lock().unwrap() = Some(a.ip());
+        }
+        match st.target(cfg.vnc_port) {
+            Some(a) => net::port_open(a.ip(), a.port()).await,
+            None => false,
+        }
     };
     let (port, token) = st.bridge.lock().unwrap().clone().ok_or("Screen bridge isn't running")?;
     Ok(VncInfo {
@@ -778,6 +880,110 @@ async fn vdisplay_disable(st: State<'_, AppState>) -> CmdResult<vdisplay::Status
         let _ = restart_screen_sharing_inner(&st, &conn, &password).await;
     }
     Ok(status)
+}
+
+// ---------- commands: remote access ----------
+
+#[derive(Serialize)]
+struct RemoteStatus {
+    /// Whether this device is set up to reach the Mac through remote access.
+    configured: bool,
+    /// This device's id on the Mac's paired list.
+    this_device: Option<String>,
+    /// The Mac's side, when connected.
+    mac: Option<remote::MacStatus>,
+}
+
+#[tauri::command]
+async fn remote_status(st: State<'_, AppState>) -> CmdResult<RemoteStatus> {
+    let mac = match st.conn().await {
+        Ok(conn) => remote::status(&conn).await.ok(),
+        Err(_) => None,
+    };
+    Ok(RemoteStatus {
+        configured: st.cfg().link_agent.is_some(),
+        this_device: st.remote.id().ok().map(|id| id.to_string()),
+        mac,
+    })
+}
+
+/// Sets up remote access: builds and starts the link on the Mac and pairs this device with it.
+#[tauri::command]
+async fn remote_setup(st: State<'_, AppState>) -> CmdResult<remote::MacStatus> {
+    let conn = st.conn().await?;
+    let password = st.password()?;
+    let me = st.remote.id().map_err(err)?;
+    let status = remote::install(&conn, &password, &me, &remote::device_name())
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let id = status.mac_id.clone().ok_or("The link started but didn't report its id")?;
+    st.update_cfg(|c| c.link_agent = Some(id));
+    Ok(status)
+}
+
+/// A one-time invite another device can use to pair with the Mac from anywhere.
+#[tauri::command]
+async fn remote_invite(st: State<'_, AppState>, name: String) -> CmdResult<String> {
+    let conn = st.conn().await?;
+    let name = if name.trim().is_empty() { "New device".to_string() } else { name.trim().to_string() };
+    remote::invite(&conn, &name).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remote_revoke(st: State<'_, AppState>, id: String) -> CmdResult<remote::MacStatus> {
+    let id: minilink_link::EndpointId = id.parse().map_err(|_| "That isn't a device id")?;
+    if st.remote.id().ok() == Some(id) {
+        return Err("That's this device. Turn remote access off instead.".into());
+    }
+    let conn = st.conn().await?;
+    remote::revoke(&conn, &id).await.map_err(err)
+}
+
+/// Turns remote access off: removes the link from the Mac (when connected) and forgets it here.
+#[tauri::command]
+async fn remote_remove(st: State<'_, AppState>) -> CmdResult<()> {
+    if let Ok(conn) = st.conn().await {
+        if conn.is_link() {
+            return Err("You're connected through remote access right now, so turning it off would cut you off. Do this from home.".into());
+        }
+        remote::uninstall(&conn).await.map_err(err)?;
+    }
+    st.update_cfg(|c| c.link_agent = None);
+    Ok(())
+}
+
+/// Pairs with a Mac from anywhere using an invite created on it, then signs in through the link.
+/// For a device that has never been on the Mac's network, like a laptop at work.
+#[tauri::command]
+async fn remote_join(
+    st: State<'_, AppState>,
+    invite: String,
+    username: String,
+    password: String,
+    remember: bool,
+) -> CmdResult<ConnectResult> {
+    let invite: minilink_link::proto::Invite = invite.parse().map_err(err)?;
+    let username = username.trim().to_string();
+    if username.is_empty() || password.is_empty() {
+        return Err("Fill in your Mac username and password.".into());
+    }
+    let link = st.remote.link().await.map_err(err)?;
+    link.pair(&invite, &remote::device_name()).await.map_err(|e| format!("{e:#}"))?;
+    st.drop_conn().await;
+    let agent = invite.agent.to_string();
+    let old = st.cfg();
+    if old.username != username {
+        old.delete_password();
+    }
+    st.update_cfg(|c| {
+        if c.link_agent.as_deref() != Some(agent.as_str()) {
+            c.host_key = None;
+        }
+        c.link_agent = Some(agent.clone());
+        c.username = username.clone();
+        c.remember_password = remember;
+    });
+    Ok(save_login_and_connect(&st, password, remember).await)
 }
 
 // ---------- commands: Turbo ----------
@@ -1113,6 +1319,7 @@ pub fn run() {
                 connect_lock: tokio::sync::Mutex::new(()),
                 bridge: Mutex::new(None),
                 turbo_bridge: Mutex::new(None),
+                remote: remote::Local::new(&app.path().app_config_dir()?),
                 terms: Mutex::new(HashMap::new()),
                 next_id: AtomicU32::new(1),
                 told_about_tray: AtomicBool::new(false),
@@ -1121,8 +1328,14 @@ pub fn run() {
             let handle = app.handle().clone();
             let target: vnc::TargetFn = Arc::new(move || {
                 let st = handle.state::<AppState>();
+                // Through remote access, the screen goes through the SSH session.
+                if let Ok(guard) = st.ssh.try_read() {
+                    if let Some(c) = guard.as_ref().filter(|c| c.is_link() && !c.is_closed()) {
+                        return Some(vnc::Target::Ssh(c.clone()));
+                    }
+                }
                 let port = st.cfg().vnc_port;
-                st.target(port)
+                st.target(port).map(vnc::Target::Tcp)
             });
             let log_handle = app.handle().clone();
             let bridge_log: vnc::LogFn = Arc::new(move |line: String| {
@@ -1227,6 +1440,12 @@ pub fn run() {
             screen_diagnostics,
             screen_locked,
             run_command,
+            remote_status,
+            remote_setup,
+            remote_invite,
+            remote_revoke,
+            remote_remove,
+            remote_join,
             turbo_status,
             turbo_install,
             turbo_restart,

@@ -3,6 +3,7 @@ import { h, icon, toast, confirm } from './ui.js';
 import { invoke, loadSettings, store } from './store.js';
 import { virtualDisplayCard } from './vdisplay.js';
 import { turboCard } from './turbocard.js';
+import { remoteCard } from './remotecard.js';
 
 let r = {};
 
@@ -19,6 +20,7 @@ export function mountSettings(el) {
   r.key = h('div.mono.small');
   r.vd = virtualDisplayCard();
   r.turbo = turboCard();
+  r.remote = remoteCard();
 
   r.autostart.addEventListener('change', async () => {
     try {
@@ -62,6 +64,7 @@ export function mountSettings(el) {
         h('div.setting-title', 'Command-line setup script'),
         h('div.setting-detail', h('span', 'Prefer the Mac’s Terminal? Run the bundled ', h('code', 'mac/setup-mac.sh'), ' on the Mac to turn on sharing and always-on power settings in one go.')),
       ),
+      r.remote,
       r.turbo,
       r.vd,
     ),
@@ -94,4 +97,5 @@ export async function showSettings() {
   r.key.textContent = s.host_key || 'Not connected yet';
   r.vd.refresh();
   r.turbo.refresh();
+  r.remote.refresh();
 }

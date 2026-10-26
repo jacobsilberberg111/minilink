@@ -1,14 +1,16 @@
 //! Local WebSocket <-> TCP bridge so the noVNC viewer in the window can talk
 //! to macOS Screen Sharing (VNC, port 5900). Only listens on 127.0.0.1 and
-//! only accepts connections that know the random per-launch token.
+//! only accepts connections that know the random per-launch token. Away from
+//! home, it goes through the SSH session (which runs over the link) instead.
 
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use crate::ssh::SshConn;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
@@ -18,8 +20,19 @@ pub struct Bridge {
     pub token: String,
 }
 
-/// Returns where the Mac's VNC server is right now, or None if unknown.
-pub type TargetFn = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
+/// How to reach the Mac's VNC server right now.
+pub enum Target {
+    /// Directly, on this network.
+    Tcp(SocketAddr),
+    /// Through this SSH session, to the Mac's own port 5900.
+    Ssh(Arc<SshConn>),
+}
+
+/// Returns how to reach the Mac's VNC server right now, or None if unknown.
+pub type TargetFn = Arc<dyn Fn() -> Option<Target> + Send + Sync>;
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 /// Receives one line describing what the bridge did, for the Screen tab's log.
 pub type LogFn = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -90,25 +103,37 @@ async fn handle(stream: TcpStream, expected: &str, target: TargetFn, log: LogFn)
     let ws = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
     let (mut ws_tx, mut ws_rx) = ws.split();
 
-    let Some(addr) = target() else {
+    let Some(target) = target() else {
         let _ = ws_tx.send(Message::Close(None)).await;
         anyhow::bail!("no address known for the Mac");
     };
-    let tcp = match tokio::time::timeout(std::time::Duration::from_secs(6), TcpStream::connect(addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let _ = ws_tx.send(Message::Close(None)).await;
-            anyhow::bail!("couldn't reach Screen Sharing at {addr}: {e}");
+    let (stream, place): (Box<dyn Stream>, String) = match target {
+        Target::Tcp(addr) => {
+            let tcp = match tokio::time::timeout(std::time::Duration::from_secs(6), TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    anyhow::bail!("couldn't reach Screen Sharing at {addr}: {e}");
+                }
+                Err(_) => {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    anyhow::bail!("timed out reaching Screen Sharing at {addr}");
+                }
+            };
+            tcp.set_nodelay(true)?;
+            (Box::new(tcp), addr.to_string())
         }
-        Err(_) => {
-            let _ = ws_tx.send(Message::Close(None)).await;
-            anyhow::bail!("timed out reaching Screen Sharing at {addr}");
-        }
+        Target::Ssh(conn) => match conn.tunnel("127.0.0.1", 5900).await {
+            Ok(ch) => (Box::new(ch.into_stream()), "the Mac, through the SSH session".to_string()),
+            Err(e) => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                anyhow::bail!("couldn't reach Screen Sharing through SSH: {e}");
+            }
+        },
     };
-    tcp.set_nodelay(true)?;
     let _session = SessionGuard::new();
-    log(format!("bridge connected to Screen Sharing at {addr}"));
-    let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
+    log(format!("bridge connected to Screen Sharing at {place}"));
+    let (mut tcp_rx, mut tcp_tx) = tokio::io::split(stream);
     let started = Instant::now();
     let to_mac = Arc::new(AtomicU64::new(0));
     let from_mac = Arc::new(AtomicU64::new(0));

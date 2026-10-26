@@ -5,6 +5,9 @@ let root;
 let els = {};
 let pickedIp = null;
 let scanning = false;
+// 'find': the Mac is on this network; 'invite': join from anywhere with an invite made on the Mac.
+let mode = 'find';
+const isMac = navigator.userAgent.includes('Mac');
 
 function guide() {
   const step = (n, title, body) => h('li.step', h('span.step-n', n), h('div', h('div.step-title', title), h('div.step-body', body)));
@@ -75,19 +78,38 @@ async function scan() {
   }
 }
 
+function setMode(m) {
+  mode = m;
+  const invite = m === 'invite';
+  els.findPart.hidden = invite;
+  els.invitePart.hidden = !invite;
+  els.head.textContent = invite ? 'Join with an invite' : 'Find your Mac';
+  els.scan.hidden = invite;
+  els.modeLink.replaceChildren(invite ? '← The Mac is on this network' : 'Away from the Mac? Join with an invite →');
+  els.error.textContent = '';
+  setTimeout(() => (invite ? els.invite : els.host).focus(), 30);
+}
+
 async function submit(e) {
   e.preventDefault();
   els.error.textContent = '';
   els.go.disabled = true;
-  els.go.replaceChildren(h('span.spinner.sm'), 'Connecting…');
+  els.go.replaceChildren(h('span.spinner.sm'), mode === 'invite' ? 'Pairing with your Mac…' : 'Connecting…');
   try {
-    const res = await invoke('connect', {
-      host: els.host.value,
-      username: els.user.value,
-      password: els.pass.value,
-      remember: els.remember.checked,
-      ip: pickedIp,
-    });
+    const res = mode === 'invite'
+      ? await invoke('remote_join', {
+        invite: els.invite.value,
+        username: els.user.value,
+        password: els.pass.value,
+        remember: els.remember.checked,
+      })
+      : await invoke('connect', {
+        host: els.host.value,
+        username: els.user.value,
+        password: els.pass.value,
+        remember: els.remember.checked,
+        ip: pickedIp,
+      });
     await loadSettings();
     if (res.ok) {
       toast('Connected to your Mac', 'success');
@@ -121,28 +143,40 @@ export function mountSetup(el) {
   els.go = h('button.btn.primary.wide', { type: 'submit' }, 'Connect');
   els.scan = h('button.btn.ghost.sm', { type: 'button', onclick: scan }, icon('refresh', 14), 'Scan');
   els.list = h('div.device-list');
+  els.invite = h('textarea.input.mono.invite-input', { id: 'f-invite', rows: 3, spellcheck: 'false', placeholder: 'minilink-…' });
+  els.head = h('h2', 'Find your Mac');
+  els.modeLink = h('button.link.mode-link', { type: 'button', onclick: () => setMode(mode === 'invite' ? 'find' : 'invite') });
+  els.findPart = h('div',
+    els.list,
+    h('div.field', h('label', { for: 'f-host' }, 'Address'), els.host),
+  );
+  els.invitePart = h('div', { hidden: true },
+    h('p.small.muted', 'On a device that’s already connected to the Mac, open Settings → Remote access → Invite a device, and paste the invite here. It works from any network.'),
+    h('div.field', h('label', { for: 'f-invite' }, 'Invite'), els.invite),
+  );
 
   root.replaceChildren(h('div.setup',
     h('div.setup-hero',
       h('img.hero-icon', { src: 'icon.png', alt: '' }),
       h('div',
         h('h1', 'Connect to your Mac mini'),
-        h('p.muted', 'MiniLink keeps an eye on your Mac and lets you use its screen, terminal and files from this PC.'),
+        h('p.muted', `MiniLink keeps an eye on your Mac and lets you use its screen, terminal and files from this ${isMac ? 'computer' : 'PC'}.`),
       ),
     ),
     h('div.setup-grid',
       h('form.card.connect', { onsubmit: submit },
-        h('div.card-head', h('h2', 'Find your Mac'), els.scan),
-        els.list,
-        h('div.field', h('label', { for: 'f-host' }, 'Address'), els.host),
+        h('div.card-head', els.head, els.scan),
+        els.findPart,
+        els.invitePart,
         h('div.field-row',
           h('div.field', h('label', { for: 'f-user' }, 'Mac username'), els.user,
             h('div.hint', 'The short account name — same as your home folder’s name.')),
           h('div.field', h('label', { for: 'f-pass' }, 'Password'), els.pass),
         ),
-        h('label.check', els.remember, h('span', 'Remember password ', h('span.muted', '(saved in Windows Credential Manager)'))),
+        h('label.check', els.remember, h('span', 'Remember password ', h('span.muted', isMac ? '(saved in your Keychain)' : '(saved in Windows Credential Manager)'))),
         els.error,
         els.go,
+        els.modeLink,
       ),
       guide(),
     ),
@@ -150,9 +184,10 @@ export function mountSetup(el) {
 }
 
 export function showSetup() {
-  if (!els.list?.childElementCount) scan();
+  setMode(mode);
+  if (mode === 'find' && !els.list?.childElementCount) scan();
   const s = store.settings || {};
   if (s.host && !els.host.value) els.host.value = s.host;
   if (s.username && !els.user.value) els.user.value = s.username;
-  setTimeout(() => (els.host.value ? (els.user.value ? els.pass : els.user) : els.host).focus(), 50);
+  if (mode === 'find') setTimeout(() => (els.host.value ? (els.user.value ? els.pass : els.user) : els.host).focus(), 50);
 }

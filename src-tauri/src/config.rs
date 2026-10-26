@@ -22,6 +22,8 @@ pub struct Config {
     pub display_name: Option<String>,
     pub notifications: bool,
     pub close_to_tray: bool,
+    /// The Mac's remote access id (its link key), when this device can reach it from anywhere.
+    pub link_agent: Option<String>,
 }
 
 impl Default for Config {
@@ -38,6 +40,7 @@ impl Default for Config {
             display_name: None,
             notifications: true,
             close_to_tray: true,
+            link_agent: None,
         }
     }
 }
@@ -58,8 +61,10 @@ impl Config {
         Ok(())
     }
 
+    /// A Mac is set up: by its address on this network, or by remote access alone (a device that
+    /// joined with an invite and has never seen the Mac's network).
     pub fn is_configured(&self) -> bool {
-        !self.host.trim().is_empty() && !self.username.trim().is_empty()
+        (!self.host.trim().is_empty() || self.link_agent.is_some()) && !self.username.trim().is_empty()
     }
 
     fn keyring_account(&self) -> String {

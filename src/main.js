@@ -1,7 +1,7 @@
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
 import { $, $$, h, icon, duration, ago } from './ui.js';
-import { invoke, listen, loadSettings, setStatus, subscribe, macName, store } from './store.js';
+import { invoke, listen, loadSettings, setStatus, subscribe, macName, store, remoteNote } from './store.js';
 import { mountSetup, showSetup } from './setup.js';
 import { mountOverview, powerActions } from './overview.js';
 import { mountScreen, showScreen, hideScreen } from './screen.js';
@@ -60,7 +60,7 @@ function updateSidebar(s) {
   $('#dev-state').textContent = !s.configured
     ? 'Not set up'
     : s.online
-      ? (s.stats ? `Online · up ${duration(s.stats.uptime_secs)}` : 'Online')
+      ? (remoteNote(s) ? `Online${remoteNote(s, true)}` : s.stats ? `Online · up ${duration(s.stats.uptime_secs)}` : 'Online')
       : `Offline${s.last_seen ? ` · seen ${ago(s.last_seen)}` : ''}`;
   const foot = $('#sidebar-foot');
   if (s.configured && !s.online) {
