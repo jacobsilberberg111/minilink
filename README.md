@@ -42,7 +42,7 @@ Tips for a Mac with no screen:
 | Screen | macOS Screen Sharing in the window, or MiniLink Turbo (below) for smooth 60 fps. Fit-to-window, Ctrl acts as ⌘ (toggle), shortcut menu (Spotlight, ⌘Tab, Force Quit…), clipboard sync both ways, quality, full screen (F11) |
 | Terminal | A real shell on the Mac. Ctrl+Shift+C / Ctrl+Shift+V copy and paste |
 | Files | Browse the Mac, upload (button or drag and drop), download, rename, new folder, move to Trash |
-| Settings | Start with Windows, keep running in the tray, notifications, saved login, forget this Mac, Turbo, virtual display |
+| Settings | Start with Windows, keep running in the tray, notifications, saved login, forget this Mac, remote access, Turbo, virtual display |
 
 ### No monitor? Black screen
 
@@ -57,6 +57,31 @@ included, see black. Two fixes:
   private `CGVirtualDisplay` API, the one BetterDisplay and DeskPad use, and makes it the main display. It runs only
   while you're logged in, so pair it with automatic login. Its log is at
   `~/Library/Logs/MiniLink/virtual-display.log`. Turn it off from the same card to remove it.
+
+### Remote access: reach the Mac from anywhere
+
+MiniLink has its own Tailscale-style link (`link/`, built on [iroh](https://www.iroh.computer)), so it reaches
+the Mac from any network without opening ports on your router.
+
+- Settings → **Remote access** → *Set up remote access*, once, from home. MiniLink builds the link's agent on the
+  Mac (installing Rust for your account the first time, a few minutes), runs it as a LaunchAgent
+  (`~/Library/LaunchAgents/app.minilink.link.plist`, log in `~/Library/Logs/MiniLink/link.log`), and pairs this
+  device. After that, whenever the Mac isn't on the same network, MiniLink connects through the link instead:
+  stats, terminal, files, Turbo and Screen Sharing all work, and the sidebar says *remote*.
+- **Another device** (say a laptop at work): *Invite a device* creates a one-time invite, valid for a day. In
+  MiniLink on the other device, choose *Away from the Mac? Join with an invite* on the setup screen and paste it.
+- How it works: each device has a key pair. Connections are end-to-end encrypted QUIC, direct when both networks
+  allow hole punching and through a relay when they don't (n0's free public relays, which are rate-limited; the
+  nearest ones to Australia are in the US and Singapore, so relayed sessions have a few hundred ms of delay).
+- What's exposed: the agent answers only paired devices, and only forwards to the Mac's own SSH (22) and Screen
+  Sharing (5900), so the Mac login is still needed on top. Invite codes are 100 bits, stored hashed, single use,
+  and wrong guesses pause pairing for an hour after 20 tries. Remove a device from the same card.
+- macOS may ask whether `minilink-link` can *find devices on local networks*. Allowing it helps direct connections
+  (it can use your router's port mapping); declining still works from other networks.
+- Testing from home: `MINILINK_FORCE_REMOTE=1` makes MiniLink skip the local network, and
+  `MINILINK_LINK_RELAY_ONLY=1` keeps the link on the relay.
+- On a Mac, MiniLink's Screen tab can also open the Mac mini in **Apple's Screen Sharing app**, through the same
+  connection. Apple's app gets Screen Sharing's best picture formats.
 
 ### Turbo: a fast screen
 
@@ -104,6 +129,8 @@ Layout:
 - `src-tauri/src/vnc.rs`: WebSocket ↔ TCP bridge for noVNC
 - `src-tauri/src/turbo.rs`: builds and controls the Turbo helper on the Mac, and its WebSocket ↔ SSH-tunnel bridge
 - `mac/turbo/main.swift`: the Turbo helper (capture, encoder, input); its header documents the wire format
+- `link/`: the remote-access link: the agent that runs on the Mac, pairing, and the client MiniLink uses
+- `src-tauri/src/remote.rs`: sets up the link's agent on the Mac and holds this device's end
 - `src-tauri/src/net.rs`: name resolution, port probes, Wake-on-LAN, Bonjour discovery
 - `src/`: the UI (one module per tab)
 - `mac/setup-mac.sh`: optional Mac-side setup script
