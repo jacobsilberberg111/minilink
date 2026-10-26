@@ -1,3 +1,5 @@
+// MiniLink patch: vendored dependency; hide its warnings, as cargo does for crates.io ones.
+#![allow(warnings)]
 //! Cross-platform library for enumerating network interfaces with metadata.
 //!
 //! `netdev` provides a unified API for discovering local network interfaces

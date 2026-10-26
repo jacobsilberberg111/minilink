@@ -40,3 +40,6 @@ tauri-plugin-single-instance = "2"
 # for macOS. patches/netdev is that release with the iOS case stubbed out; drop this once fixed upstream.
 [patch.crates-io]
 netdev = { path = "patches/netdev" }
+# netwatch 0.19.3 (also from iroh) reads the routing socket with constants libc lacks on iOS;
+# patches/netwatch uses netdev for interfaces and the default route there instead.
+netwatch = { path = "patches/netwatch" }
