@@ -14,7 +14,8 @@
   "bundle": {
     "iOS": {
       "minimumSystemVersion": "17.0",
-      "developmentTeam": "3F6BYY9YMT"
+      "developmentTeam": "3F6BYY9YMT",
+      "frameworks": ["SystemConfiguration"]
     }
   }
 }
