@@ -89,6 +89,8 @@ pub struct AppState {
     screen_forward: tokio::sync::OnceCell<u16>,
     terms: Mutex<HashMap<u32, Arc<ChannelWriteHalf<Msg>>>>,
     next_id: AtomicU32,
+    /// Whether the "still in the tray" notice was shown (desktop only).
+    #[cfg(desktop)]
     told_about_tray: AtomicBool,
 }
 
@@ -1406,6 +1408,7 @@ pub fn run() {
                 screen_forward: tokio::sync::OnceCell::new(),
                 terms: Mutex::new(HashMap::new()),
                 next_id: AtomicU32::new(1),
+                #[cfg(desktop)]
                 told_about_tray: AtomicBool::new(false),
             });
 
