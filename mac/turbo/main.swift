@@ -16,9 +16,10 @@
 //                   (needs no permission); "noise" adds a video-sized patch that never compresses.
 //              0x13 ack      (empty) the viewer received one frame
 //
-// Flow control: at most a few frames may be unacknowledged. Past that the Mac skips encoding and
-// sends the newest picture once the viewer catches up, so a slow link lowers the frame rate
-// instead of building up delay (and never needs a keyframe to recover).
+// Flow control: about one round trip's worth of frames may be unacknowledged (at least four).
+// Past that the Mac skips encoding and sends the newest picture once the viewer catches up, so a
+// slow link lowers the frame rate instead of building up delay (and never needs a keyframe to
+// recover). The round trip used is the lowest seen lately, so queueing can't inflate the window.
 
 import AppKit
 import ApplicationServices
@@ -261,9 +262,21 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The newest picture, kept so it can be sent again (keyframe requests, catching up, sharpening).
     private var lastBuffer: CVPixelBuffer?
     private var forceKeyframe = true
-    /// Frames encoded but not yet acknowledged by the viewer, and the most allowed (see the top).
+    /// Frames encoded but not yet acknowledged by the viewer (see the top).
     private var inFlight = 0
-    var maxInFlight = 4
+    /// When each unacknowledged frame was encoded, oldest first, to measure the round trip.
+    private var sentAt: [UInt64] = []
+    /// The lowest round trip in the last ten seconds, in seconds; nil until measured.
+    private var minRtt: Double?
+    private var windowMin = Double.infinity
+    private var windowStart = DispatchTime.now().uptimeNanoseconds
+    private var fps = 60
+
+    private var maxInFlight: Int {
+        guard let minRtt else { return 4 }
+        // Enough frames to fill one round trip at the frame rate, plus a little slack.
+        return max(4, min(60, Int((minRtt * Double(fps)).rounded(.up)) + 2))
+    }
     /// A newer picture is waiting for the viewer to catch up.
     private var pending = false
     /// Re-encodes left for a picture that stopped changing. Each one sharpens it, since the first
@@ -318,13 +331,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.width = w
                 self.height = h
                 self.displayID = display.displayID
-                self.inFlight = 0
-                self.pending = false
+                self.resetFlow(fps: fps)
                 self.forceKeyframe = true
                 do {
                     self.encoder?.invalidate()
                     self.encoder = try Encoder(width: w, height: h, fps: fps, bitrate: bitrate,
-                                               onDrop: { [weak owner = self] in owner?.ack() }) { [weak owner = self] data, key, ts in
+                                               onDrop: { [weak owner = self] in owner?.dropped() }) { [weak owner = self] data, key, ts in
                         owner?.onFrame?(data, key, ts)
                     }
                 } catch {
@@ -360,13 +372,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let h = 1080
             self.width = w
             self.height = h
-            self.inFlight = 0
-            self.pending = false
-            self.forceKeyframe = true
+            self.resetFlow(fps: fps)
             do {
                 self.encoder?.invalidate()
                 self.encoder = try Encoder(width: w, height: h, fps: fps, bitrate: bitrate,
-                                               onDrop: { [weak owner = self] in owner?.ack() }) { [weak owner = self] data, key, ts in
+                                               onDrop: { [weak owner = self] in owner?.dropped() }) { [weak owner = self] data, key, ts in
                     owner?.onFrame?(data, key, ts)
                 }
             } catch {
@@ -441,15 +451,51 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// The viewer received a frame (or the encoder skipped one, so it won't arrive); if a newer
-    /// picture was held back, send it now.
+    private func resetFlow(fps: Int) {
+        self.fps = fps
+        inFlight = 0
+        sentAt.removeAll()
+        pending = false
+        forceKeyframe = true
+    }
+
+    /// The viewer received a frame; if a newer picture was held back, send it now.
     func ack() {
         queue.async {
-            self.inFlight = max(0, self.inFlight - 1)
-            if self.pending, self.inFlight < self.maxInFlight, let buffer = self.lastBuffer {
-                self.pending = false
-                self.encode(buffer)
+            if !self.sentAt.isEmpty {
+                self.measure(self.sentAt.removeFirst())
             }
+            self.frameDone()
+        }
+    }
+
+    /// The encoder skipped a frame (to keep to the bitrate), so no ack will come for it.
+    func dropped() {
+        queue.async {
+            // It's almost always the frame just submitted.
+            if !self.sentAt.isEmpty { self.sentAt.removeLast() }
+            self.frameDone()
+        }
+    }
+
+    private func frameDone() {
+        inFlight = max(0, inFlight - 1)
+        if pending, inFlight < maxInFlight, let buffer = lastBuffer {
+            pending = false
+            encode(buffer)
+        }
+    }
+
+    private func measure(_ sent: UInt64) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let rtt = Double(now &- sent) / 1e9
+        windowMin = min(windowMin, rtt)
+        // Follow the round trip down at once, and up only once a whole window has been higher.
+        if minRtt == nil || rtt < minRtt! { minRtt = rtt }
+        if now &- windowStart > 10_000_000_000 {
+            minRtt = windowMin
+            windowMin = .infinity
+            windowStart = now
         }
     }
 
@@ -467,6 +513,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let key = forceKeyframe
         forceKeyframe = false
         inFlight += 1
+        sentAt.append(DispatchTime.now().uptimeNanoseconds)
         // Host-clock timestamps keep re-encodes of an older picture in order.
         encoder?.encode(buffer, pts: CMClockGetTime(CMClockGetHostTimeClock()), forceKeyframe: key)
     }
