@@ -9,17 +9,25 @@
 //   Mac -> PC  0x01 hello   JSON {version, screen, input, width, height}
 //              0x03 frame   [flags u8: 1 = keyframe][timestamp µs: u64 BE][H.264 Annex B]
 //              0x05 status  JSON {message, code?}
+//              0x06 stats   JSON {bitrate, targetBitrate, rttMs, window} about twice a second
 //   PC -> Mac  0x10 input    JSON {t: move|down|up|scroll|key|release, ...}
 //              0x11 keyframe (empty)
 //              0x12 settings JSON {fps, bitrate, maxWidth, test?}; starts (or restarts) the stream.
+//                   bitrate is the most the stream may use; it adapts below that to the link.
 //                   test: "pattern" or "noise" streams a made-up picture instead of the screen
 //                   (needs no permission); "noise" adds a video-sized patch that never compresses.
 //              0x13 ack      (empty) the viewer received one frame
 //
-// Flow control: about one round trip's worth of frames may be unacknowledged (at least four).
-// Past that the Mac skips encoding and sends the newest picture once the viewer catches up, so a
-// slow link lowers the frame rate instead of building up delay (and never needs a keyframe to
-// recover). The round trip used is the lowest seen lately, so queueing can't inflate the window.
+// Flow control: a round trip's worth of frames plus about 150 ms of slack may be unacknowledged,
+// so Wi-Fi's latency spikes don't stall the stream. Past that the Mac skips encoding and sends the
+// newest picture once the viewer catches up, so a slow link lowers the frame rate instead of
+// building up delay (and never needs a keyframe to recover). The round trip used is the lowest
+// seen lately, so queueing can't inflate the window.
+//
+// Adaptive bitrate: twice a second the Mac compares how long acks take with that lowest round
+// trip. Frames queueing up (acks running late, or the window filling) cut the bitrate by a
+// quarter; a clear link raises it again a tenth at a time, up to what the viewer asked for. So a
+// worse link costs some sharpness instead of frames, and the frame rate stays at 60.
 
 import AppKit
 import ApplicationServices
@@ -30,8 +38,9 @@ import Network
 import ScreenCaptureKit
 import VideoToolbox
 
-let version = "1"
-let port: UInt16 = 47800
+let version = "2"
+/// MINILINK_TURBO_PORT lets a trial build run beside the installed one (with a test pattern).
+let port: UInt16 = UInt16(ProcessInfo.processInfo.environment["MINILINK_TURBO_PORT"] ?? "") ?? 47800
 
 func log(_ message: String) {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
@@ -39,7 +48,7 @@ func log(_ message: String) {
 }
 
 enum MsgType: UInt8 {
-    case hello = 0x01, frame = 0x03, status = 0x05
+    case hello = 0x01, frame = 0x03, status = 0x05, stats = 0x06
     case input = 0x10, keyframe = 0x11, settings = 0x12, ack = 0x13
 }
 
@@ -69,7 +78,11 @@ final class Server {
     var onMessage: ((UInt8, Data) -> Void)?
 
     func start() throws {
-        let params = NWParameters.tcp
+        // No Nagle: a small frame (a cursor move, a typed letter) goes out at once instead of
+        // waiting for the previous one to be acknowledged.
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
         params.requiredInterfaceType = .loopback
         params.allowLocalEndpointReuse = true
         let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
@@ -187,6 +200,12 @@ final class Encoder {
         log("encoder ready: \(width)x\(height) @\(fps)fps, \(bitrate / 1_000_000) Mbps")
     }
 
+    /// Changes the target bitrate of the running stream, without a keyframe or a restart.
+    func setBitrate(_ bitrate: Int) {
+        guard let session else { return }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+    }
+
     func encode(_ buffer: CVPixelBuffer, pts: CMTime, forceKeyframe: Bool) {
         guard let session else { return }
         let props = forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary : nil
@@ -273,10 +292,26 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var fps = 60
 
     private var maxInFlight: Int {
-        guard let minRtt else { return 4 }
-        // Enough frames to fill one round trip at the frame rate, plus a little slack.
-        return max(4, min(60, Int((minRtt * Double(fps)).rounded(.up)) + 2))
+        // A round trip's worth of frames, plus ~150 ms so a Wi-Fi latency spike (common: acks
+        // come back over the same radio) doesn't stall a stream the link can actually carry.
+        let rtt = minRtt ?? 0.02
+        return max(8, min(90, Int(((rtt + 0.15) * Double(fps)).rounded(.up)) + 2))
     }
+
+    // Adaptive bitrate (see the top).
+    /// What the viewer asked for: the most the stream may use.
+    private var targetBitrate = 16_000_000
+    /// What the encoder is set to now.
+    private(set) var bitrate = 16_000_000
+    /// Each ack's round trip minus the lowest lately, in seconds, since the last adjustment.
+    private var excess: [Double] = []
+    /// Times a picture had to wait because the window was full, since the last adjustment.
+    private var held = 0
+    private var lastCut = DispatchTime.now().uptimeNanoseconds
+    private var startedAt = DispatchTime.now().uptimeNanoseconds
+    private var abrTimer: DispatchSourceTimer?
+    private var floorBitrate: Int { max(1_500_000, targetBitrate / 8) }
+    var onStats: (([String: Any]) -> Void)?
     /// A newer picture is waiting for the viewer to catch up.
     private var pending = false
     /// Re-encodes left for a picture that stopped changing. Each one sharpens it, since the first
@@ -343,6 +378,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                     completion("Couldn't start the video encoder: \(error.localizedDescription)")
                     return
                 }
+                self.startAdapting(target: bitrate)
                 let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
                 do {
                     try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
@@ -383,6 +419,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 completion("Couldn't start the video encoder: \(error.localizedDescription)")
                 return
             }
+            self.startAdapting(target: bitrate)
             let attrs: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                 kCVPixelBufferWidthKey: w,
@@ -434,6 +471,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.testTimer?.cancel()
             self.testTimer = nil
             self.testPool = nil
+            self.abrTimer?.cancel()
+            self.abrTimer = nil
             self.refineTimer?.cancel()
             self.stream?.stopCapture { _ in }
             self.stream = nil
@@ -457,6 +496,50 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         sentAt.removeAll()
         pending = false
         forceKeyframe = true
+        excess.removeAll()
+        held = 0
+    }
+
+    /// Starts the twice-a-second bitrate adjustment. Call on `queue`.
+    private func startAdapting(target: Int) {
+        targetBitrate = target
+        bitrate = target
+        lastCut = DispatchTime.now().uptimeNanoseconds
+        startedAt = lastCut
+        abrTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        t.setEventHandler { [weak self] in self?.adapt() }
+        t.resume()
+        abrTimer = t
+    }
+
+    private func adapt() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        // A queue building up shows as delay that never drops back during the interval (even the
+        // quickest ack is late); Wi-Fi jitter makes some acks late but not all, so it's ignored.
+        let standing = excess.min() ?? 0
+        let warmingUp = now &- startedAt < 1_500_000_000
+        let congested = !warmingUp && ((excess.count >= 4 && standing > 0.04) || held >= 3)
+        var next = bitrate
+        if congested {
+            next = max(floorBitrate, Int(Double(bitrate) * 0.75))
+            lastCut = now
+        } else if now &- lastCut > 2_000_000_000, standing < 0.015, bitrate < targetBitrate {
+            next = min(targetBitrate, Int(Double(bitrate) * 1.1))
+        }
+        if next != bitrate {
+            bitrate = next
+            encoder?.setBitrate(next)
+        }
+        excess.removeAll(keepingCapacity: true)
+        held = 0
+        onStats?([
+            "bitrate": bitrate,
+            "targetBitrate": targetBitrate,
+            "rttMs": Int(((minRtt ?? 0) * 1000).rounded()),
+            "window": maxInFlight,
+        ])
     }
 
     /// The viewer received a frame; if a newer picture was held back, send it now.
@@ -497,11 +580,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             windowMin = .infinity
             windowStart = now
         }
+        excess.append(max(0, rtt - (minRtt ?? rtt)))
     }
 
     /// Encodes the picture now, or holds it back while the viewer is too far behind.
     private func submit(_ buffer: CVPixelBuffer) {
         if inFlight >= maxInFlight {
+            if !pending { held += 1 }
             pending = true
             return
         }
@@ -685,6 +770,10 @@ final class Turbo {
             for shift in stride(from: 56, through: 0, by: -8) { payload.append(UInt8(UInt64(bitPattern: ts) >> UInt64(shift) & 0xff)) }
             payload.append(data)
             self.server.queue.async { self.server.send(.frame, payload) }
+        }
+        capture.onStats = { [weak self] stats in
+            guard let self else { return }
+            self.server.queue.async { self.server.send(.stats, json(stats)) }
         }
         capture.onError = { [weak self] message in
             guard let self else { return }

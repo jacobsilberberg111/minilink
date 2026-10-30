@@ -24,6 +24,8 @@ pub struct Config {
     pub close_to_tray: bool,
     /// The Mac's remote access id (its link key), when this device can reach it from anywhere.
     pub link_agent: Option<String>,
+    /// Pause AWDL (AirDrop, Handoff) on the Mac while a Turbo stream is open, for steadier Wi-Fi.
+    pub quiet_wifi: bool,
 }
 
 impl Default for Config {
@@ -41,6 +43,7 @@ impl Default for Config {
             notifications: true,
             close_to_tray: true,
             link_agent: None,
+            quiet_wifi: false,
         }
     }
 }

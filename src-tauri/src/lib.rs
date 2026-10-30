@@ -501,6 +501,7 @@ struct Settings {
     last_ip: Option<String>,
     /// The Mac's remote access id, when this device is set up for it.
     link_agent: Option<String>,
+    quiet_wifi: bool,
 }
 
 #[tauri::command]
@@ -517,6 +518,7 @@ fn get_settings(st: State<'_, AppState>) -> Settings {
         mac_addresses: c.mac_addresses,
         last_ip: c.last_ip,
         link_agent: c.link_agent,
+        quiet_wifi: c.quiet_wifi,
     }
 }
 
@@ -1036,6 +1038,22 @@ async fn turbo_uninstall(st: State<'_, AppState>) -> CmdResult<turbo::Status> {
     turbo::uninstall(&conn).await.map_err(err)
 }
 
+/// Turns "Pause AirDrop while streaming" on or off. The change applies to the Mac right away:
+/// switching it on mid-stream pauses AWDL now, switching it off brings AWDL straight back.
+#[tauri::command]
+async fn set_quiet_wifi(st: State<'_, AppState>, on: bool) -> CmdResult<()> {
+    if on {
+        st.password().map_err(|_| "MiniLink needs your Mac password to pause AirDrop on it".to_string())?;
+    }
+    st.update_cfg(|c| c.quiet_wifi = on);
+    let (Ok(conn), Ok(password)) = (st.conn().await, st.password()) else { return Ok(()) };
+    let applied = turbo::quiet_wifi(&conn, &password, on).await;
+    if applied.is_err() && on {
+        st.update_cfg(|c| c.quiet_wifi = false);
+    }
+    applied.map_err(err)
+}
+
 /// Where the Turbo viewer connects: the local WebSocket that tunnels to the helper.
 #[tauri::command]
 fn turbo_url(st: State<'_, AppState>) -> CmdResult<String> {
@@ -1440,7 +1458,22 @@ pub fn run() {
             let turbo_log: turbo::LogFn = Arc::new(move |line: String| {
                 let _ = log_handle.emit("vnc-log", line);
             });
-            let tb = tauri::async_runtime::block_on(turbo::start(turbo_conn, turbo_log))?;
+            // With "Pause AirDrop while streaming" on, each stream (re)starts the Mac's AWDL guard.
+            let opened_handle = app.handle().clone();
+            let turbo_opened: turbo::StreamFn = Arc::new(move || {
+                let h = opened_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = h.state::<AppState>();
+                    if !st.cfg().quiet_wifi {
+                        return;
+                    }
+                    let (Ok(conn), Ok(password)) = (st.conn().await, st.password()) else { return };
+                    if let Err(e) = turbo::quiet_wifi(&conn, &password, true).await {
+                        let _ = h.emit("vnc-log", format!("turbo: couldn't pause AWDL on the Mac: {e}"));
+                    }
+                });
+            });
+            let tb = tauri::async_runtime::block_on(turbo::start(turbo_conn, turbo_log, turbo_opened))?;
             *app.state::<AppState>().turbo_bridge.lock().unwrap() = Some((tb.port, tb.token));
 
             #[cfg(desktop)]
@@ -1504,6 +1537,7 @@ pub fn run() {
             remote_remove,
             remote_join,
             turbo_status,
+            set_quiet_wifi,
             turbo_install,
             turbo_restart,
             turbo_uninstall,

@@ -411,11 +411,20 @@ async function openTurbo() {
     setOverlay(null);
     v.focus();
     syncClipboardToMac();
+    watchSight();
   });
   v.addEventListener('stats', (e) => {
     const st = e.detail;
     r.turboStats.textContent = `${st.fps} fps · ${st.mbps.toFixed(1)} Mbps`;
-    r.turboStats.title = `${st.width}×${st.height}, decoding takes ${st.decodeMs.toFixed(1)} ms per frame`;
+    const parts = [`${st.width}×${st.height}`, `decoding ${st.decodeMs.toFixed(1)} ms a frame`];
+    if (st.bitrateMbps != null) {
+      parts.push(st.bitrateMbps < st.maxMbps - 0.5
+        ? `bitrate adapted to ${st.bitrateMbps.toFixed(1)} of ${st.maxMbps.toFixed(0)} Mbps for this link`
+        : `bitrate up to ${st.maxMbps.toFixed(0)} Mbps`);
+      if (st.rttMs != null) parts.push(`${st.rttMs} ms round trip`);
+    }
+    parts.push(`smoothing ${st.smoothingMs} ms`);
+    r.turboStats.title = parts.join(', ');
   });
   v.addEventListener('close', (e) => {
     const { code, reason } = e.detail;
@@ -1067,6 +1076,7 @@ export function mountScreen(el) {
     if (!turbo) setTimeout(reconnectFresh, 1500);
   });
   window.addEventListener('focus', () => visible && syncClipboardToMac());
+  document.addEventListener('visibilitychange', watchSight);
   r.canvasHost.addEventListener('mouseenter', () => syncClipboardToMac());
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F11' && visible) {
@@ -1107,8 +1117,40 @@ export function showScreen() {
   visible = true;
   if (!rfb && !turbo && state === 'idle' && store.status?.online) connect();
   else (turbo || rfb)?.focus();
+  watchSight();
 }
 
 export function hideScreen() {
   visible = false;
+  watchSight();
+}
+
+// An open Turbo stream keeps the Mac capturing and encoding, and with "Pause AirDrop while
+// streaming" keeps AirDrop paused, so it's closed once the screen has been out of sight (another
+// tab, or the window hidden) for a while. Coming back opens it again.
+const PARK_AFTER_MS = 30000;
+let parkTimer = null;
+let parked = false;
+
+function watchSight() {
+  const seen = visible && !document.hidden;
+  if (seen) {
+    clearTimeout(parkTimer);
+    parkTimer = null;
+    if (parked && !rfb && !turbo && state === 'idle' && store.status?.online) connect();
+    parked = false;
+  } else if (turbo && !parkTimer) {
+    parkTimer = setTimeout(() => {
+      parkTimer = null;
+      if (!turbo || (visible && !document.hidden)) return;
+      slog('turbo: closed the stream while the screen is out of sight');
+      turbo.disconnect();
+      turbo = null;
+      r.turboStats.textContent = '';
+      r.inputHint.hidden = true;
+      setState('idle');
+      setOverlay('idle', 'Screen disconnected', null, [h('button.btn.primary', { onclick: connect }, icon('play', 14), 'Connect')]);
+      parked = true;
+    }, PARK_AFTER_MS);
+  }
 }

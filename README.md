@@ -99,12 +99,29 @@ input MiniLink sends back. MiniLink decodes the video with WebCodecs (hardware d
 - The helper listens only on the Mac's 127.0.0.1:47800. MiniLink reaches it through its SSH connection, so the
   stream is encrypted and needs your login. It's signed with the hardened runtime, so nothing can inject into it
   to borrow its permissions.
-- Flow control: the Mac keeps at most four frames unacknowledged and otherwise skips to the newest picture, so a slow
-  link lowers the frame rate instead of adding delay. A still screen is re-sent twice to sharpen it.
-- Quality presets: Data saver (30 fps, 4 Mbps, 1280 wide), Balanced (60 fps, 12 Mbps), Sharpest (60 fps, 30 Mbps).
-  A still desktop uses almost nothing; the bitrate is a ceiling for busy moments.
-- A MiniLink update that changes the helper rebuilds it, and macOS asks for both permissions again. Settings →
-  MiniLink Turbo shows its state and log, and removes it.
+- Flow control: a round trip's worth of frames plus about 150 ms may be unacknowledged, so Wi-Fi's latency spikes
+  don't stall the stream; past that the Mac skips to the newest picture, so a slow link lowers the frame rate
+  instead of adding delay. A still screen is re-sent twice to sharpen it.
+- Adaptive bitrate: the Mac watches how late acknowledgements come back. A queue building up (delay that never drops
+  back to the round trip) cuts the bitrate by a quarter; a clear link raises it a tenth at a time, up to the preset.
+  Random Wi-Fi jitter is ignored, so it doesn't cost sharpness.
+- Smoothing: the viewer shows each picture on the screen's refresh at the pace the Mac captured it, delayed by just
+  enough to hide how unevenly the network delivers frames (the 97th percentile of recent lateness, up to 90 ms). On
+  Ethernet or clean Wi-Fi that's a few milliseconds. Hover over the fps figure to see it, the bitrate and the round trip.
+- Quality presets: Data saver (30 fps, up to 5 Mbps, 1280 wide), Balanced (60 fps, up to 24 Mbps, captured at the
+  window's own pixel width and refitted when you resize it), Sharpest (60 fps, up to 45 Mbps, the Mac's full
+  resolution). A still desktop uses almost nothing.
+- Signing: the helper is signed with a certificate made once on the Mac (in its own keychain next to the helper's
+  source), so macOS keeps its permissions when an update rebuilds it. Only a change of signer clears them. A
+  MiniLink with an older helper leaves a newer one in place rather than swapping it back. Settings → MiniLink Turbo
+  shows its state and log, and removes it.
+- Wi-Fi: Macs step their Wi-Fi away about twice a second for AWDL (AirDrop, Handoff, Universal Control), which shows
+  up as frames arriving in bursts. Settings → MiniLink Turbo → **Pause AirDrop while streaming** stops that: when a
+  stream opens, MiniLink uses your Mac password to start a small root task that keeps `awdl0` down while a Turbo
+  viewer is connected, then brings it back up and exits about six seconds after the last one leaves (or right away
+  when you switch the setting off). An Ethernet cable on the Mac avoids the problem altogether.
+- A Turbo stream closes once the Screen tab has been out of sight (another tab, or the window hidden) for 30
+  seconds, so the Mac isn't encoding a picture nobody sees, and reopens when you come back.
 
 Security notes: the password is stored in Windows Credential Manager (only if you tick "Remember"). The Mac's SSH
 host key is pinned on first connect and you're warned if it changes. The screen bridge listens only on 127.0.0.1

@@ -2,7 +2,7 @@
 // Mac and what permissions it has, and lets you set it up, restart it or remove it.
 
 import { h, icon, toast, confirm } from './ui.js';
-import { invoke, store } from './store.js';
+import { invoke, loadSettings, store } from './store.js';
 
 function describe(s) {
   if (!s) return { cls: '', text: store.status?.ssh_connected ? 'Unknown' : 'Connect to the Mac to check' };
@@ -20,6 +20,7 @@ export function turboCard() {
   const restartBtn = h('button.btn.sm', {}, icon('restart', 14), 'Restart');
   const removeBtn = h('button.btn.sm.danger', {}, icon('trash', 14), 'Remove from Mac');
   const log = h('pre.mono.small.vd-log', '');
+  const quiet = h('input', { type: 'checkbox' });
   const buttons = [setupBtn, restartBtn, removeBtn];
 
   const render = (s) => {
@@ -58,16 +59,36 @@ export function turboCard() {
     });
   });
 
+  quiet.addEventListener('change', async () => {
+    quiet.disabled = true;
+    try {
+      await invoke('set_quiet_wifi', { on: quiet.checked });
+      await loadSettings();
+      toast(quiet.checked ? 'AirDrop and Handoff pause on the Mac while Turbo streams' : 'AirDrop and Handoff stay on while Turbo streams', 'success');
+    } catch (e) {
+      toast(String(e), 'error', 8000);
+      quiet.checked = !!(await loadSettings().catch(() => store.settings))?.quiet_wifi;
+    } finally {
+      quiet.disabled = false;
+    }
+  });
+
   const card = h('div.card.vd-card',
     h('div.card-head', h('h2', 'MiniLink Turbo'), h('div.row-gap', h('span.vd-state', dot, stateText))),
     h('div.setting-detail',
       'A much smoother Screen tab: a small helper app on the Mac streams its screen as hardware-encoded video, the way Parsec does. ',
       'Switch it on with the Turbo toggle in the Screen tab. It needs the Screen Recording and Accessibility permissions on the Mac.'),
     h('div.row-gap.vd-controls', setupBtn, restartBtn, removeBtn),
+    h('label.setting-row',
+      h('div',
+        h('div.setting-title', 'Pause AirDrop while streaming'),
+        h('div.setting-detail', 'About twice a second the Mac’s Wi-Fi steps away for AirDrop, Handoff and Universal Control, which makes the picture arrive in bursts. With this on, MiniLink pauses them while Turbo streams and turns them back on soon after you stop watching. Uses your Mac password.')),
+      h('span.tog.big', quiet, h('span.tog-track'))),
     h('details.vd-details', h('summary', 'What the Mac reported'), log),
   );
 
   card.refresh = async () => {
+    quiet.checked = !!store.settings?.quiet_wifi;
     if (!store.status?.ssh_connected) {
       render(null);
       return;
