@@ -5,7 +5,7 @@
 import { touch } from './ui.js';
 import { installTouch, keyFor, plainText } from './turbotouch.js';
 
-const T = { hello: 0x01, frame: 0x03, status: 0x05, stats: 0x06, input: 0x10, keyframe: 0x11, settings: 0x12, ack: 0x13 };
+const T = { hello: 0x01, frame: 0x03, status: 0x05, stats: 0x06, cursor: 0x07, input: 0x10, keyframe: 0x11, settings: 0x12, ack: 0x13 };
 
 /** WebSocket close code the bridge uses when the helper on the Mac can't be reached. */
 export const CLOSE_UNREACHABLE = 4001;
@@ -18,6 +18,27 @@ export const QUALITIES = [
   { id: 'balanced', label: 'Balanced', fps: 60, bitrate: 24_000_000, maxWidth: 'fit' },
   { id: 'high', label: 'Sharpest', fps: 60, bitrate: 45_000_000, maxWidth: 0 },
 ];
+
+/**
+ * Turbo Ultra: the Mac's display switches to a mode the size of this screen, Retina when Windows
+ * scales its own (so everything looks the same size as on Windows), and the stream is captured at
+ * exactly this screen's pixels, at 120 fps when the screen refreshes that fast. The cursor is drawn
+ * here from the Mac's cursor shapes, so it moves with no delay and there's only one.
+ * @param {{ width: number, height: number, scale: number, hz: number }} screen physical pixels
+ */
+export function ultraQuality({ width, height, scale, hz }) {
+  const retina = scale >= 1.25;
+  const fast = hz >= 100 && width * height <= 2560 * 1600;
+  return {
+    id: 'ultra', label: 'Ultra', fps: fast ? 120 : 60, bitrate: 60_000_000, maxWidth: width, localCursor: true,
+    display: {
+      width: retina ? Math.round(width / scale) : width,
+      height: retina ? Math.round(height / scale) : height,
+      hz: fast ? 120 : 60,
+      retina,
+    },
+  };
+}
 
 /** Frames the decoder may queue before acks are held back (which makes the Mac send fewer). */
 const MAX_DECODE_QUEUE = 2;
@@ -175,6 +196,9 @@ export class TurboViewer extends EventTarget {
     this.opts.quality = q;
     this.requestedWidth = this.captureWidth(q);
     const settings = { fps: q.fps, bitrate: q.bitrate, maxWidth: this.requestedWidth };
+    if (q.display) settings.display = q.display;
+    if (q.localCursor) settings.localCursor = true;
+    this.showCursor();
     // Developer check of the whole path without screen permission: localStorage
     // 'minilink.turboTest' = 'pattern' or 'noise' streams the helper's test picture instead.
     let test = null;
@@ -196,6 +220,42 @@ export class TurboViewer extends EventTarget {
       this.opts.log(`turbo: window changed; asking for ${w || 'native'} wide`);
       this.applyQuality(q);
     }
+  }
+
+  /** Sends one key by its KeyboardEvent.code. The Windows key is ⌘; with "Ctrl = ⌘", so is Ctrl. */
+  sendKey(code, down, repeat = false) {
+    if (this.opts.ctrlAsCmd()) {
+      if (code === 'ControlLeft') code = 'MetaLeft';
+      else if (code === 'ControlRight') code = 'MetaRight';
+    }
+    this.send(T.input, { t: 'key', code, down, repeat });
+  }
+
+  /**
+   * The mouse pointer over the picture: a dot (the Mac's own arrow follows in the video), or with
+   * localCursor the Mac's cursor shape itself, at the Mac's size (2x picture, hot spot in points).
+   */
+  showCursor() {
+    if (!this.opts.quality?.localCursor) {
+      this.canvas.style.cursor = DOT_CURSOR;
+      return;
+    }
+    const c = this.macCursor;
+    if (!c) {
+      this.canvas.style.cursor = 'default';
+      return;
+    }
+    const url = `data:image/png;base64,${c.png}`;
+    const x = Math.round(c.x);
+    const y = Math.round(c.y);
+    this.canvas.style.cursor = `image-set(url("${url}") 2x) ${x} ${y}, default`;
+    // Without image-set the picture shows at twice the size; better than no cursor.
+    if (!this.canvas.style.cursor.includes('image-set')) this.canvas.style.cursor = `url("${url}") ${x * 2} ${y * 2}, default`;
+  }
+
+  /** Lets go of every key and button held on the Mac. */
+  release() {
+    this.send(T.input, { t: 'release' });
   }
 
   /** Presses keys in order and releases them in reverse, e.g. ['MetaLeft', 'Space']. */
@@ -248,6 +308,9 @@ export class TurboViewer extends EventTarget {
       this.onFrame(payload, data.length);
     } else if (type === T.stats) {
       try { this.macStats = JSON.parse(new TextDecoder().decode(payload)); } catch { /* ignore */ }
+    } else if (type === T.cursor) {
+      try { this.macCursor = JSON.parse(new TextDecoder().decode(payload)); } catch { return; }
+      this.showCursor();
     } else if (type === T.hello || type === T.status) {
       let info = {};
       try { info = JSON.parse(new TextDecoder().decode(payload)); } catch { /* ignore */ }
@@ -464,12 +527,7 @@ export class TurboViewer extends EventTarget {
       if (e.key === 'F11') return; // MiniLink's own full-screen toggle
       e.preventDefault();
       e.stopPropagation();
-      let code = e.code;
-      if (this.opts.ctrlAsCmd()) {
-        if (code === 'ControlLeft') code = 'MetaLeft';
-        else if (code === 'ControlRight') code = 'MetaRight';
-      }
-      if (code) this.send(T.input, { t: 'key', code, down, repeat: e.repeat });
+      if (e.code) this.sendKey(e.code, down, e.repeat);
     };
     this.on(c, 'keydown', key(true));
     this.on(c, 'keyup', key(false));

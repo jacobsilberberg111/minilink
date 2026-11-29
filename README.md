@@ -94,8 +94,9 @@ input MiniLink sends back. MiniLink decodes the video with WebCodecs (hardware d
   Apple's Command Line Tools (about 30 seconds), installs it as `~/Applications/MiniLink Turbo.app`, and runs it
   with a LaunchAgent (`~/Library/LaunchAgents/app.minilink.turbo.plist`) while you're logged in.
 - macOS then asks to let **MiniLink Turbo** record the screen. Approve it in System Settings → Privacy & Security →
-  Screen & System Audio Recording, and turn it on under Accessibility too (for the mouse and keyboard). Switch Turbo
-  off for a moment to do this through Screen Sharing, then press *Restart Turbo*.
+  Screen & System Audio Recording, and turn it on under Device Control and Data Access too (called Accessibility on
+  older macOS; for the mouse and keyboard). Switch Turbo off for a moment to do this through Screen Sharing, then
+  press *Restart Turbo*.
 - The helper listens only on the Mac's 127.0.0.1:47800. MiniLink reaches it through its SSH connection, so the
   stream is encrypted and needs your login. It's signed with the hardened runtime, so nothing can inject into it
   to borrow its permissions.
@@ -122,6 +123,27 @@ input MiniLink sends back. MiniLink decodes the video with WebCodecs (hardware d
   when you switch the setting off). An Ethernet cable on the Mac avoids the problem altogether.
 - A Turbo stream closes once the Screen tab has been out of sight (another tab, or the window hidden) for 30
   seconds, so the Mac isn't encoding a picture nobody sees, and reopens when you come back.
+
+#### Turbo Ultra: the whole screen becomes the Mac
+
+Press **Ultra** in the Screen tab, or **Ctrl+Alt+Enter** from anywhere in Windows (if another app owns that,
+MiniLink falls back to Ctrl+Alt+Shift+Enter, then Ctrl+Alt+U; hover over the button to see which). The same
+shortcut brings Windows back.
+
+- MiniLink goes full screen with nothing around the picture.
+- The Mac's display switches to a mode the size of this screen: Retina when Windows scales its own (on a
+  2560×1600 screen at 150%, it looks like 1707×1067 and is drawn at 3414×2134), so everything looks the same size
+  as on Windows. It's streamed at exactly the screen's pixels, at 120 fps when the screen refreshes at 100 Hz or
+  faster (up to 2560×1600), otherwise 60. Leaving Ultra, or disconnecting, puts the Mac's display mode back.
+- The first time, MiniLink restarts its virtual display once to add that mode
+  (`virtual-display.js <w> <h> <ultraW> <ultraH>`); a Mac with a real or dummy monitor uses whatever modes it has.
+- Every key goes to the Mac, the Windows key, Alt+Tab and Alt+F4 included, through a low-level keyboard hook that
+  only runs while Ultra is on and MiniLink is in front (`src-tauri/src/ultra.rs`), so the Windows key does nothing
+  on the PC. It's ⌘ on the Mac; with "Ctrl = ⌘" on, so is Ctrl. Ctrl+Alt+Delete and Windows+L still go to
+  Windows.
+- One cursor, with no delay: the Mac leaves its cursor out of the video and sends its shape (arrow, I-beam,
+  resize…) whenever it changes, and MiniLink shows that shape as the PC's own pointer.
+- MiniLink stays above the Windows taskbar while in Ultra, so the Mac's Dock is never covered.
 
 Security notes: the password is stored in Windows Credential Manager (only if you tick "Remember"). The Mac's SSH
 host key is pinned on first connect and you're warned if it changes. The screen bridge listens only on 127.0.0.1

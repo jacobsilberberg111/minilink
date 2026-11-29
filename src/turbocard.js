@@ -9,7 +9,7 @@ function describe(s) {
   if (!s.installed) return { cls: '', text: s.tools ? 'Not set up' : 'Not set up (the Mac needs Apple’s Command Line Tools)' };
   if (!s.running) return { cls: 'bad', text: 'Installed, not running' };
   if (s.screen === false) return { cls: 'warn', text: 'Waiting for Screen Recording permission on the Mac' };
-  if (s.input === false) return { cls: 'warn', text: 'Running; mouse and keyboard need the Accessibility permission' };
+  if (s.input === false) return { cls: 'warn', text: 'Running; mouse and keyboard need Device Control and Data Access (Accessibility on older macOS)' };
   return { cls: 'ok', text: s.up_to_date ? 'Running' : 'Running an older version (updates when you connect)' };
 }
 
@@ -77,7 +77,7 @@ export function turboCard() {
     h('div.card-head', h('h2', 'MiniLink Turbo'), h('div.row-gap', h('span.vd-state', dot, stateText))),
     h('div.setting-detail',
       'A much smoother Screen tab: a small helper app on the Mac streams its screen as hardware-encoded video, the way Parsec does. ',
-      'Switch it on with the Turbo toggle in the Screen tab. It needs the Screen Recording and Accessibility permissions on the Mac.'),
+      'Switch it on with the Turbo toggle in the Screen tab. It needs the Screen Recording and Device Control and Data Access (Accessibility on older macOS) permissions on the Mac.'),
     h('div.row-gap.vd-controls', setupBtn, restartBtn, removeBtn),
     h('label.setting-row',
       h('div',

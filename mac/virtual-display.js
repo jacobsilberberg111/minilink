@@ -6,7 +6,9 @@
 // main display, and keeps it alive for as long as the process runs.
 //
 // MiniLink installs it as a LaunchAgent so it runs in the logged-in user's session:
-//   osascript -l JavaScript virtual-display.js <width> <height>
+//   osascript -l JavaScript virtual-display.js <width> <height> [<ultraWidth> <ultraHeight>]
+// The optional size is for Turbo Ultra: a Retina (HiDPI) mode that looks like ultraWidth x ultraHeight
+// at 60 and 120 Hz, matched to the PC's screen. Turbo switches to it while Ultra is on.
 // Everything it does is logged to stdout/stderr, which the LaunchAgent sends to a log file.
 
 ObjC.import('Cocoa');
@@ -119,12 +121,15 @@ function modeSizes(width, height) {
   });
 }
 
-function createDisplay(width, height, attempt) {
+function createDisplay(width, height, ultra, attempt) {
   const desc = $.CGVirtualDisplayDescriptor.alloc.init;
   desc.setName($('MiniLink Display'));
-  // Leave headroom up to 4K like DeskPad and BetterDummy; the last attempt matches the mode exactly.
-  const maxW = attempt < 2 ? Math.max(width, 3840) : width;
-  const maxH = attempt < 2 ? Math.max(height, 2160) : height;
+  // Leave headroom up to 4K like DeskPad and BetterDummy; the last attempt matches the modes exactly.
+  // A Retina mode needs twice its size in pixels.
+  const needW = Math.max(width, ultra ? ultra[0] * 2 : 0);
+  const needH = Math.max(height, ultra ? ultra[1] * 2 : 0);
+  const maxW = attempt < 2 ? Math.max(needW, 3840) : needW;
+  const maxH = attempt < 2 ? Math.max(needH, 2160) : needH;
   desc.setMaxPixelsWide(maxW);
   desc.setMaxPixelsHigh(maxH);
   setSize(desc, maxW, maxH);
@@ -180,7 +185,10 @@ function keepAwake() {
 function run(argv) {
   const width = parseInt(argv[0], 10) || 1920;
   const height = parseInt(argv[1], 10) || 1080;
-  log(`starting ${width}x${height} on ${$.NSProcessInfo.processInfo.operatingSystemVersionString.js}`);
+  const uw = parseInt(argv[2], 10);
+  const uh = parseInt(argv[3], 10);
+  const ultra = uw > 0 && uh > 0 ? [uw, uh] : null;
+  log(`starting ${width}x${height}${ultra ? ` with a Turbo Ultra mode of ${uw}x${uh} (Retina)` : ''} on ${$.NSProcessInfo.processInfo.operatingSystemVersionString.js}`);
 
   let available = false;
   try {
@@ -206,7 +214,7 @@ function run(argv) {
 
   let display = null;
   for (let attempt = 0; attempt < 3 && !display; attempt++) {
-    display = createDisplay(width, height, attempt);
+    display = createDisplay(width, height, ultra, attempt);
     if (!display) {
       log(`attempt ${attempt + 1}: macOS returned no display`);
       runFor(1.5);
@@ -218,16 +226,19 @@ function run(argv) {
   }
 
   const settings = $.CGVirtualDisplaySettings.alloc.init;
-  // HiDPI stays off: with it a 1920x1080 display would show a giant 960x540 desktop, or need
-  // 4x the pixels over the network.
-  settings.setHiDPI(0);
+  // HiDPI is only on when Turbo Ultra asked for a Retina mode; the everyday modes stay 1x, so the
+  // normal stream doesn't carry 4x the pixels.
+  settings.setHiDPI(ultra ? 1 : 0);
   const sizes = modeSizes(width, height);
   const modes = $.NSMutableArray.array;
   for (const [w, h] of sizes) modes.addObject($.CGVirtualDisplayMode.alloc.initWithWidthHeightRefreshRate(w, h, 60));
+  if (ultra) {
+    for (const hz of [120, 60]) modes.addObject($.CGVirtualDisplayMode.alloc.initWithWidthHeightRefreshRate(ultra[0], ultra[1], hz));
+  }
   settings.setModes(modes);
   const applied = display.applySettings(settings);
   const id = display.displayID;
-  log(`created virtual display ${id}; modes ${sizes.map(([w, h]) => `${w}x${h}`).join(', ')} @60Hz applied: ${applied}`);
+  log(`created virtual display ${id}; modes ${sizes.map(([w, h]) => `${w}x${h}`).join(', ')} @60Hz${ultra ? `, Ultra ${ultra[0]}x${ultra[1]} @120/60Hz` : ''} applied: ${applied}`);
   if (!id) {
     log('ERROR the virtual display has no ID, so macOS did not attach it');
     return;

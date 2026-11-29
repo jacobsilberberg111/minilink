@@ -10,9 +10,15 @@
 //              0x03 frame   [flags u8: 1 = keyframe][timestamp µs: u64 BE][H.264 Annex B]
 //              0x05 status  JSON {message, code?}
 //              0x06 stats   JSON {bitrate, targetBitrate, rttMs, window} about twice a second
+//              0x07 cursor  JSON {png, w, h, x, y} the Mac's cursor picture (drawn at 2x; size and hot
+//                           spot in points) whenever it changes, while localCursor is on
 //   PC -> Mac  0x10 input    JSON {t: move|down|up|scroll|key|release, ...}
 //              0x11 keyframe (empty)
-//              0x12 settings JSON {fps, bitrate, maxWidth, test?}; starts (or restarts) the stream.
+//              0x12 settings JSON {fps, bitrate, maxWidth, test?, display?, localCursor?}; starts (or restarts) the
+//                            stream. display {width, height, hz, retina} (Turbo Ultra) switches the Mac's
+//                            main display to the mode that looks like that size until settings without
+//                            it arrive or the viewer leaves. localCursor leaves the cursor out of the
+//                            picture and sends its shape instead, for the viewer to draw with no delay.
 //                   bitrate is the most the stream may use; it adapts below that to the link.
 //                   test: "pattern" or "noise" streams a made-up picture instead of the screen
 //                   (needs no permission); "noise" adds a video-sized patch that never compresses.
@@ -38,7 +44,7 @@ import Network
 import ScreenCaptureKit
 import VideoToolbox
 
-let version = "2"
+let version = "5"
 /// MINILINK_TURBO_PORT lets a trial build run beside the installed one (with a test pattern).
 let port: UInt16 = UInt16(ProcessInfo.processInfo.environment["MINILINK_TURBO_PORT"] ?? "") ?? 47800
 
@@ -48,7 +54,7 @@ func log(_ message: String) {
 }
 
 enum MsgType: UInt8 {
-    case hello = 0x01, frame = 0x03, status = 0x05, stats = 0x06
+    case hello = 0x01, frame = 0x03, status = 0x05, stats = 0x06, cursor = 0x07
     case input = 0x10, keyframe = 0x11, settings = 0x12, ack = 0x13
 }
 
@@ -328,7 +334,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onFrame: ((Data, Bool, Int64) -> Void)?
     var onError: ((String) -> Void)?
 
-    func start(fps: Int, bitrate: Int, maxWidth: Int, completion: @escaping (String?) -> Void) {
+    func start(fps: Int, bitrate: Int, maxWidth: Int, cursor: Bool, completion: @escaping (String?) -> Void) {
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
             guard let self else { return }
             guard let content else {
@@ -359,7 +365,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-            cfg.showsCursor = true
+            cfg.showsCursor = cursor
             cfg.queueDepth = 6
 
             self.queue.async {
@@ -635,6 +641,93 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
 // MARK: - Input
 
+/// Watches the Mac's cursor picture and reports it when it changes (arrow, I-beam, resize…), so the
+/// viewer can draw the cursor itself, right where the mouse is, instead of a step behind in the video.
+final class CursorWatcher {
+    private var timer: Timer?
+    private var last: Data?
+    var onChange: (([String: Any]) -> Void)?
+
+    /// Main thread only.
+    func start() {
+        guard timer == nil else { return }
+        last = nil
+        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.check() }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func check() {
+        guard let cursor = NSCursor.currentSystem else { return }
+        let size = cursor.image.size
+        guard size.width > 0, size.height > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        rep.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        cursor.image.draw(in: NSRect(origin: .zero, size: size))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png = rep.representation(using: .png, properties: [:]), png != last else { return }
+        last = png
+        onChange?([
+            "png": png.base64EncodedString(),
+            "w": size.width, "h": size.height,
+            "x": cursor.hotSpot.x, "y": cursor.hotSpot.y,
+        ])
+    }
+}
+
+/// Switches the main display to the mode Turbo Ultra asks for, and back to the one it had.
+final class DisplayMode {
+    private var saved: (id: CGDirectDisplayID, mode: CGDisplayMode)?
+
+    /// Uses the mode that looks like width x height, Retina (twice the pixels) or not as asked, at
+    /// the refresh rate nearest hz. Returns what it chose, or nil if the display has no such mode.
+    func use(width: Int, height: Int, hz: Double, retina: Bool) -> String? {
+        let id = CGMainDisplayID()
+        let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode],
+              let current = CGDisplayCopyDisplayMode(id) else { return nil }
+        let score = { (m: CGDisplayMode) -> Double in
+            ((m.pixelWidth >= m.width * 2) == retina ? 1000 : 0) - abs((m.refreshRate > 0 ? m.refreshRate : 60) - hz)
+        }
+        guard let best = modes
+            .filter({ $0.width == width && $0.height == height && $0.isUsableForDesktopGUI() })
+            .max(by: { score($0) < score($1) }) else { return nil }
+        if saved?.id != id { saved = (id, current) }
+        if best.ioDisplayModeID != current.ioDisplayModeID { configure(id, best) }
+        return "\(best.width)x\(best.height) (\(best.pixelWidth)x\(best.pixelHeight) pixels) @\(Int(best.refreshRate.rounded()))Hz"
+    }
+
+    /// Puts back the mode the display had before use(); nothing if it wasn't switched.
+    func restore() {
+        guard let saved else { return }
+        self.saved = nil
+        if CGDisplayCopyDisplayMode(saved.id)?.ioDisplayModeID != saved.mode.ioDisplayModeID {
+            configure(saved.id, saved.mode)
+            log("display back to \(saved.mode.width)x\(saved.mode.height)")
+        }
+    }
+
+    private func configure(_ id: CGDirectDisplayID, _ mode: CGDisplayMode) {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
+        CGConfigureDisplayWithDisplayMode(config, id, mode, nil)
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        if err != .success { log("couldn't switch the display mode (error \(err.rawValue))") }
+    }
+}
+
+/// Whether macOS lets the helper send mouse and keyboard events.
+func canControlInput() -> Bool {
+    CGPreflightPostEventAccess() || AXIsProcessTrusted()
+}
+
 /// Applies mouse and keyboard events to the captured display. Needs the Accessibility permission.
 final class Input {
     private let source = CGEventSource(stateID: .hidSystemState)
@@ -746,6 +839,10 @@ final class Turbo {
     let server = Server()
     let capture = Capture()
     let input = Input()
+    let displayMode = DisplayMode()
+    let cursorWatcher = CursorWatcher()
+    /// Leave the cursor out of the picture and send its shape instead (Turbo Ultra).
+    var localCursor = false
     var fps = 60
     var bitrate = 16_000_000
     var maxWidth = 0
@@ -756,12 +853,16 @@ final class Turbo {
 
     func run() {
         let screen = CGPreflightScreenCaptureAccess()
-        let control = CGPreflightPostEventAccess()
+        let control = canControlInput()
         log("MiniLink Turbo \(version) starting; Screen Recording \(screen ? "allowed" : "NOT allowed"), Accessibility \(control ? "allowed" : "NOT allowed")")
-        // Each shows macOS's prompt on the Mac's screen once; after that the switches live in
-        // System Settings → Privacy & Security.
+        // These show macOS's prompts on the Mac's screen; the switches live in System Settings →
+        // Privacy & Security. The Accessibility request is what adds the helper to that list, which
+        // macOS 27 calls Device Control and Data Access. CGRequestPostEventAccess didn't add it.
         if !screen { CGRequestScreenCaptureAccess() }
-        if !control { CGRequestPostEventAccess() }
+        if !control {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
 
         capture.onFrame = { [weak self] data, key, ts in
             guard let self else { return }
@@ -770,6 +871,10 @@ final class Turbo {
             for shift in stride(from: 56, through: 0, by: -8) { payload.append(UInt8(UInt64(bitPattern: ts) >> UInt64(shift) & 0xff)) }
             payload.append(data)
             self.server.queue.async { self.server.send(.frame, payload) }
+        }
+        cursorWatcher.onChange = { [weak self] shape in
+            guard let self else { return }
+            self.server.queue.async { self.server.send(.cursor, json(shape)) }
         }
         capture.onStats = { [weak self] stats in
             guard let self else { return }
@@ -818,7 +923,7 @@ final class Turbo {
         server.send(.hello, json([
             "version": version,
             "screen": CGPreflightScreenCaptureAccess(),
-            "input": CGPreflightPostEventAccess(),
+            "input": canControlInput(),
             "width": capture.width,
             "height": capture.height,
         ]))
@@ -849,14 +954,18 @@ final class Turbo {
         if let test {
             capture.startTestPattern(fps: fps, bitrate: bitrate, noise: test == "noise", completion: started)
         } else {
-            capture.start(fps: fps, bitrate: bitrate, maxWidth: maxWidth, completion: started)
+            capture.start(fps: fps, bitrate: bitrate, maxWidth: maxWidth, cursor: !localCursor, completion: started)
         }
     }
 
     private func stopStreaming() {
         capturing = false
         capture.stop()
-        DispatchQueue.main.async { self.input.handle(["t": "release"]) }
+        DispatchQueue.main.async {
+            self.input.handle(["t": "release"])
+            self.displayMode.restore()
+            self.cursorWatcher.stop()
+        }
     }
 
     private func handle(_ type: UInt8, _ body: Data) {
@@ -874,8 +983,20 @@ final class Turbo {
             if let v = s["bitrate"] as? Int { bitrate = min(max(v, 1_000_000), 80_000_000) }
             if let v = s["maxWidth"] as? Int { maxWidth = max(v, 0) }
             test = s["test"] as? String
+            localCursor = s["localCursor"] as? Bool ?? false
             log("settings: \(fps) fps, \(bitrate / 1_000_000) Mbps, max width \(maxWidth == 0 ? "native" : String(maxWidth))\(test.map { ", test \($0)" } ?? "")")
-            startStreaming()
+            let display = s["display"] as? [String: Any]
+            DispatchQueue.main.async {
+                if let d = display, let w = d["width"] as? Int, let h = d["height"] as? Int {
+                    let hz = (d["hz"] as? NSNumber)?.doubleValue ?? 60
+                    let retina = d["retina"] as? Bool ?? true
+                    log("Ultra display: " + (self.displayMode.use(width: w, height: h, hz: hz, retina: retina) ?? "this display has no \(w)x\(h) mode"))
+                } else {
+                    self.displayMode.restore()
+                }
+                if self.localCursor { self.cursorWatcher.start() } else { self.cursorWatcher.stop() }
+                self.server.queue.async { self.startStreaming() }
+            }
         default:
             break
         }

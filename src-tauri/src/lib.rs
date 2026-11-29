@@ -6,6 +6,8 @@ mod remote;
 mod ssh;
 mod stats;
 mod turbo;
+#[cfg(windows)]
+mod ultra;
 mod vdisplay;
 mod vnc;
 
@@ -808,7 +810,9 @@ async fn vdisplay_enable(st: State<'_, AppState>, width: u32, height: u32) -> Cm
     }
     let conn = st.conn().await?;
     let password = st.password()?;
-    let status = vdisplay::enable(&conn, &password, width, height).await.map_err(|e| format!("{e:#}"))?;
+    // Keep the Turbo Ultra mode it already offers.
+    let ultra = vdisplay::status(&conn).await.ok().and_then(|s| s.ultra);
+    let status = vdisplay::enable(&conn, &password, width, height, ultra).await.map_err(|e| format!("{e:#}"))?;
     if status.running && !status.log.contains("ERROR") {
         // Screen Sharing keeps capturing the display it started with, so restart it to pick up
         // the new main display.
@@ -893,6 +897,40 @@ async fn restart_screen_sharing(st: State<'_, AppState>) -> CmdResult<()> {
     let conn = st.conn().await?;
     let password = st.password()?;
     restart_screen_sharing_inner(&st, &conn, &password).await
+}
+
+#[derive(Serialize)]
+struct UltraDisplay {
+    /// Whether the Mac uses MiniLink's virtual display (otherwise Ultra uses whatever it has).
+    virtual_display: bool,
+    /// Whether the display had to be restarted to add the mode.
+    changed: bool,
+}
+
+/// Makes sure MiniLink's virtual display offers a Retina mode that looks like width x height, the
+/// size of this PC's screen in its own scaled pixels, for Turbo Ultra to switch to. Adding it
+/// restarts the virtual display once; after that it's already there.
+#[tauri::command]
+async fn vdisplay_ultra(st: State<'_, AppState>, width: u32, height: u32) -> CmdResult<UltraDisplay> {
+    if !(640..=3840).contains(&width) || !(400..=2160).contains(&height) {
+        return Err("That screen size isn't supported".into());
+    }
+    let conn = st.conn().await?;
+    let s = vdisplay::status(&conn).await.map_err(err)?;
+    if !s.installed {
+        return Ok(UltraDisplay { virtual_display: false, changed: false });
+    }
+    if s.running && s.up_to_date && s.ultra == Some([width, height]) {
+        return Ok(UltraDisplay { virtual_display: true, changed: false });
+    }
+    let password = st.password()?;
+    let [w, h] = s.size.unwrap_or([1920, 1080]);
+    let status = vdisplay::enable(&conn, &password, w, h, Some([width, height])).await.map_err(|e| format!("{e:#}"))?;
+    if !status.running || status.log.contains("ERROR") {
+        return Err(format!("The virtual display didn't restart: {}", status.log.lines().last().unwrap_or("")));
+    }
+    let _ = restart_screen_sharing_inner(&st, &conn, &password).await;
+    Ok(UltraDisplay { virtual_display: true, changed: true })
 }
 
 #[tauri::command]
@@ -1052,6 +1090,64 @@ async fn set_quiet_wifi(st: State<'_, AppState>, on: bool) -> CmdResult<()> {
         st.update_cfg(|c| c.quiet_wifi = false);
     }
     applied.map_err(err)
+}
+
+/// Turbo Ultra: while on (and MiniLink is in front), every key goes to the Mac, the Windows key and
+/// Alt+Tab included. Only Windows has this; elsewhere the viewer's own key handling stays.
+#[tauri::command]
+fn ultra_capture(on: bool) -> bool {
+    #[cfg(windows)]
+    {
+        ultra::capture(on);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        false
+    }
+}
+
+/// The shortcut that turns Turbo Ultra on and off from anywhere, if there is one.
+#[tauri::command]
+fn ultra_hotkey() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        ultra::hotkey()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Serialize)]
+struct UltraKey {
+    code: &'static str,
+    down: bool,
+    repeat: bool,
+}
+
+/// The Ultra hotkey, from anywhere, brings MiniLink forward and tells the Screen tab to switch Ultra.
+#[cfg(windows)]
+fn start_ultra_keys(app: &AppHandle) {
+    let events = app.clone();
+    let logs = app.clone();
+    ultra::start(
+        move |e| match e {
+            ultra::Event::Toggle => {
+                show_main(&events);
+                let _ = events.emit("ultra-toggle", ());
+            }
+            ultra::Event::Key { code, down, repeat } => {
+                let _ = events.emit("ultra-key", UltraKey { code, down, repeat });
+            }
+        },
+        move |line| {
+            let _ = logs.emit("vnc-log", line);
+        },
+    );
 }
 
 /// Where the Turbo viewer connects: the local WebSocket that tunnels to the helper.
@@ -1478,6 +1574,8 @@ pub fn run() {
 
             #[cfg(desktop)]
             setup_tray(app)?;
+            #[cfg(windows)]
+            start_ultra_keys(app.handle());
 
             tauri::async_runtime::spawn(monitor(app.handle().clone()));
 
@@ -1524,6 +1622,7 @@ pub fn run() {
             enable_screen_sharing,
             vdisplay_status,
             vdisplay_enable,
+            vdisplay_ultra,
             vdisplay_disable,
             restart_screen_sharing,
             open_screen_sharing_app,
@@ -1538,6 +1637,8 @@ pub fn run() {
             remote_join,
             turbo_status,
             set_quiet_wifi,
+            ultra_capture,
+            ultra_hotkey,
             turbo_install,
             turbo_restart,
             turbo_uninstall,

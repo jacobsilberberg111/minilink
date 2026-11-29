@@ -24,6 +24,10 @@ pub struct Status {
     pub up_to_date: bool,
     /// Last lines of the script's log, newest last.
     pub log: String,
+    /// The display's everyday size, as the background job starts it.
+    pub size: Option<[u32; 2]>,
+    /// The Retina size it also offers for Turbo Ultra, if any.
+    pub ultra: Option<[u32; 2]>,
 }
 
 struct Paths {
@@ -60,9 +64,10 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn plist(p: &Paths, width: u32, height: u32) -> String {
+fn plist(p: &Paths, width: u32, height: u32, ultra: Option<[u32; 2]>) -> String {
     let script = xml_escape(&p.script);
     let log = xml_escape(&p.log);
+    let ultra = ultra.map(|[w, h]| format!("\n    <string>{w}</string>\n    <string>{h}</string>")).unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -76,7 +81,7 @@ fn plist(p: &Paths, width: u32, height: u32) -> String {
     <string>JavaScript</string>
     <string>{script}</string>
     <string>{width}</string>
-    <string>{height}</string>
+    <string>{height}</string>{ultra}
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -108,7 +113,8 @@ pub async fn status(conn: &SshConn) -> Result<Status> {
     let p = paths(conn).await?;
     let cmd = format!(
         "[ -f {plist} ] && echo installed; launchctl print {domain}/{LABEL} 2>/dev/null | grep -q 'state = running' && echo running; \
-         echo \"hash=$(shasum -a 256 {script} 2>/dev/null | cut -d' ' -f1)\"; echo ---; tail -n 30 {log} 2>/dev/null",
+         echo \"hash=$(shasum -a 256 {script} 2>/dev/null | cut -d' ' -f1)\"; \
+         echo \"args=$(plutil -extract ProgramArguments json -o - {plist} 2>/dev/null)\"; echo ---; tail -n 30 {log} 2>/dev/null",
         plist = shell_quote(&p.plist),
         domain = p.domain(),
         script = shell_quote(&p.script),
@@ -117,16 +123,33 @@ pub async fn status(conn: &SshConn) -> Result<Status> {
     let out = conn.exec_timeout(&cmd, None, 15).await?.stdout_str();
     let (head, log) = out.split_once("---\n").unwrap_or((&out, ""));
     let remote_hash = head.lines().find_map(|l| l.strip_prefix("hash=")).unwrap_or("").trim();
+    let (size, ultra) = sizes_from_args(head.lines().find_map(|l| l.strip_prefix("args=")).unwrap_or(""));
     Ok(Status {
         installed: head.lines().any(|l| l == "installed"),
         running: head.lines().any(|l| l == "running"),
         up_to_date: remote_hash == script_hash(),
         log: log.trim_end().to_string(),
+        size,
+        ultra,
     })
 }
 
-/// Installs (or reinstalls at a new size) and starts the virtual display.
-pub async fn enable(conn: &SshConn, password: &str, width: u32, height: u32) -> Result<Status> {
+/// The sizes in the background job's arguments (a JSON array): everything after the script's path.
+fn sizes_from_args(json: &str) -> (Option<[u32; 2]>, Option<[u32; 2]>) {
+    let args: Vec<String> = serde_json::from_str(json.trim()).unwrap_or_default();
+    let nums: Vec<u32> = args
+        .iter()
+        .skip_while(|a| !a.ends_with("virtual-display.js"))
+        .skip(1)
+        .filter_map(|a| a.parse().ok())
+        .collect();
+    let pair = |i: usize| nums.get(i).zip(nums.get(i + 1)).map(|(&w, &h)| [w, h]);
+    (pair(0), pair(2))
+}
+
+/// Installs (or reinstalls at a new size) and starts the virtual display. `ultra` adds a Retina mode
+/// of that size for Turbo Ultra.
+pub async fn enable(conn: &SshConn, password: &str, width: u32, height: u32, ultra: Option<[u32; 2]>) -> Result<Status> {
     let p = paths(conn).await?;
     let dirs = [&p.script, &p.plist, &p.log]
         .iter()
@@ -135,7 +158,7 @@ pub async fn enable(conn: &SshConn, password: &str, width: u32, height: u32) -> 
         .join(" ");
     conn.exec_timeout(&format!("mkdir -p {dirs}"), None, 10).await?;
     write_file(conn, &p.script, &script()).await.context("installing the display script")?;
-    write_file(conn, &p.plist, &plist(&p, width, height)).await.context("installing the background job")?;
+    write_file(conn, &p.plist, &plist(&p, width, height, ultra)).await.context("installing the background job")?;
 
     let target = format!("{}/{LABEL}", p.domain());
     let restart = format!(
@@ -196,11 +219,22 @@ mod tests {
             plist: "/Users/a&b/Library/LaunchAgents/app.minilink.virtualdisplay.plist".into(),
             log: "/Users/a&b/Library/Logs/MiniLink/virtual-display.log".into(),
         };
-        let x = plist(&p, 1920, 1080);
+        let x = plist(&p, 1920, 1080, None);
         assert!(x.contains("<string>/Users/a&amp;b/Library/Application Support/MiniLink/virtual-display.js</string>"));
         assert!(x.contains("<string>1920</string>"));
+        let u = plist(&p, 1920, 1080, Some([1707, 1067]));
+        assert!(u.contains("<string>1080</string>\n    <string>1707</string>\n    <string>1067</string>\n  </array>"));
         assert!(x.contains("<string>Aqua</string>"));
         assert_eq!(p.domain(), "gui/501");
+    }
+
+    #[test]
+    fn reads_sizes_from_the_job_arguments() {
+        let args = r#"["/usr/bin/osascript","-l","JavaScript","/Users/a/Library/Application Support/MiniLink/virtual-display.js","1920","1080","1707","1067"]"#;
+        assert_eq!(sizes_from_args(args), (Some([1920, 1080]), Some([1707, 1067])));
+        let plain = r#"["/usr/bin/osascript","-l","JavaScript","/x/virtual-display.js","2560","1440"]"#;
+        assert_eq!(sizes_from_args(plain), (Some([2560, 1440]), None));
+        assert_eq!(sizes_from_args(""), (None, None));
     }
 
     #[test]

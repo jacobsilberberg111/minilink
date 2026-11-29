@@ -4,7 +4,7 @@ import { invoke, listen, store, subscribe } from './store.js';
 import { readText, writeText, macToPc } from './clipboard.js';
 import { enableVirtualDisplay, ensureVirtualDisplay } from './vdisplay.js';
 import { slog, logLines, clearLog, onLog } from './screenlog.js';
-import { TurboViewer, QUALITIES, CLOSE_UNREACHABLE } from './turbo.js';
+import { TurboViewer, QUALITIES, CLOSE_UNREACHABLE, ultraQuality } from './turbo.js';
 import { phoneKeyboard } from './phonekeys.js';
 import { keyFor, plainText } from './turbotouch.js';
 
@@ -282,7 +282,125 @@ export async function connect(fmt) {
 // ---------- Turbo ----------
 
 function turboQuality() {
-  return QUALITIES.find((q) => q.id === prefs.turboQuality) || QUALITIES[1];
+  return ultra || QUALITIES.find((q) => q.id === prefs.turboQuality) || QUALITIES[1];
+}
+
+// ---------- Turbo Ultra ----------
+// The whole screen becomes the Mac: MiniLink goes full screen with nothing around the picture, the
+// Mac's display switches to this screen's size (see ultraQuality), and every key goes to the Mac,
+// the Windows key and Alt+Tab included. A hotkey (Ctrl+Alt+Enter, unless another app has it) goes
+// in and out, from anywhere in Windows.
+
+let ultra = null; // the Ultra quality, while Ultra is on
+let ultraBusy = false;
+let ultraWasFullscreen = false;
+
+/** The screen's refresh rate, measured over a few frames. */
+function refreshRate() {
+  return new Promise((resolve) => {
+    let first = null;
+    let n = 0;
+    const tick = (t) => {
+      if (first === null) first = t;
+      if (++n > 20) resolve(1000 / ((t - first) / 20));
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+function showCurtain(leaving, sub = '') {
+  r.ultraSub.textContent = sub;
+  r.ultraCurtain.classList.toggle('leaving', leaving);
+  r.ultraCurtain.classList.add('show');
+}
+
+const hideCurtain = () => r.ultraCurtain.classList.remove('show');
+
+/** Waits until the picture arrives at Ultra's size (or a few seconds pass). */
+async function ultraPicture(width) {
+  for (let i = 0; i < 40 && turbo?.canvas.width !== width; i++) await new Promise((ok) => setTimeout(ok, 100));
+}
+
+export async function enterUltra() {
+  if (ultra || ultraBusy) return;
+  ultraBusy = true;
+  try {
+    if (location.hash !== '#screen') location.hash = '#screen';
+    showCurtain(false);
+    const { getCurrentWindow, currentMonitor } = await import('@tauri-apps/api/window');
+    const [mon, hz] = await Promise.all([currentMonitor().catch(() => null), refreshRate()]);
+    const scale = mon?.scaleFactor || window.devicePixelRatio || 1;
+    const q = ultraQuality({
+      width: mon?.size.width || Math.round(window.screen.width * scale),
+      height: mon?.size.height || Math.round(window.screen.height * scale),
+      scale,
+      hz,
+    });
+    slog(`ultra: this screen is ${q.maxWidth} wide at ${Math.round(hz)} Hz; asking the Mac for ${q.display.width}x${q.display.height}${q.display.retina ? ' Retina' : ''} at ${q.fps} fps`);
+    if (store.status?.ssh_connected) {
+      const slow = setTimeout(() => (r.ultraSub.textContent = 'Getting the Mac’s display ready, just this once…'), 1500);
+      try {
+        const d = await invoke('vdisplay_ultra', { width: q.display.width, height: q.display.height });
+        if (d.changed) slog('ultra: the virtual display now offers the Ultra mode');
+      } catch (e) {
+        slog(`ultra: couldn’t prepare the Mac’s display: ${e}`);
+      } finally {
+        clearTimeout(slow);
+        r.ultraSub.textContent = '';
+      }
+    }
+    const w = getCurrentWindow();
+    ultraWasFullscreen = await w.isFullscreen();
+    if (!ultraWasFullscreen) await w.setFullscreen(true);
+    // Above the Windows taskbar too, so it can't cover the Mac's Dock.
+    await w.setAlwaysOnTop(true).catch(() => {});
+    document.body.classList.add('fullscreen', 'ultra');
+    ultra = q;
+    if (!prefs.turbo) {
+      prefs.turbo = true;
+      savePrefs();
+      r.turboInput.checked = true;
+      updateModeUI();
+    }
+    if (turbo) turbo.applyQuality(q);
+    else reconnectFresh();
+    await invoke('ultra_capture', { on: true });
+    turbo?.focus();
+    await ultraPicture(q.maxWidth);
+    hideCurtain();
+    r.ultraHint.classList.add('show');
+    setTimeout(() => r.ultraHint.classList.remove('show'), 3500);
+  } catch (e) {
+    slog(`ultra: ${e}`);
+    hideCurtain();
+  } finally {
+    ultraBusy = false;
+  }
+}
+
+export async function exitUltra() {
+  if (!ultra || ultraBusy) return;
+  ultraBusy = true;
+  try {
+    await invoke('ultra_capture', { on: false });
+    turbo?.release();
+    showCurtain(true);
+    r.ultraHint.classList.remove('show');
+    ultra = null;
+    turbo?.applyQuality(turboQuality());
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    await getCurrentWindow().setAlwaysOnTop(false).catch(() => {});
+    if (!ultraWasFullscreen) {
+      await getCurrentWindow().setFullscreen(false);
+      document.body.classList.remove('fullscreen');
+    }
+    document.body.classList.remove('ultra');
+    setTimeout(hideCurtain, 260);
+    setTimeout(() => turbo?.focus(), 100);
+  } finally {
+    ultraBusy = false;
+  }
 }
 
 /** Switches back to Screen Sharing, e.g. to approve Turbo's permissions on the Mac's screen. */
@@ -949,6 +1067,23 @@ export function mountScreen(el) {
     if (nearBottom) r.logText.scrollTop = r.logText.scrollHeight;
   });
   listen('vnc-log', (e) => slog(`bridge: ${e.payload}`));
+  listen('ultra-toggle', () => (ultra ? exitUltra() : enterUltra()));
+  listen('ultra-key', (e) => turbo?.sendKey(e.payload.code, e.payload.down, e.payload.repeat));
+  r.ultraSub = h('div.ultra-sub');
+  r.ultraCurtain = h('div.ultra-curtain',
+    h('div.ultra-mark', h('span', 'TURBO'), h('span.ultra-word', 'ULTRA')),
+    h('div.ultra-line'),
+    r.ultraSub,
+  );
+  r.ultraHint = h('div.ultra-hint');
+  document.body.append(r.ultraCurtain, r.ultraHint);
+  r.ultraBtn = h('button.btn.sm.ultra-btn.desk-only', { title: 'Turbo Ultra: your whole screen becomes the Mac', onclick: enterUltra }, icon('zap', 14), 'Ultra');
+  invoke('ultra_hotkey').then((key) => {
+    // Coming out always works with Ctrl+Alt+Enter, even if no hotkey could be registered.
+    const out = (key || 'Ctrl+Alt+Enter').split('+');
+    r.ultraHint.replaceChildren(...out.map((k) => h('kbd', k)), h('span', 'to leave Ultra'));
+    if (key) r.ultraBtn.title = `Turbo Ultra: your whole screen becomes the Mac (${key}, from anywhere)`;
+  }).catch(() => {});
 
   r.lockHint = h('div.black-hint', { hidden: true },
     icon('shield', 18),
@@ -966,7 +1101,7 @@ export function mountScreen(el) {
     icon('keyboard', 18),
     h('div',
       h('div.black-hint-title', 'Mouse and keyboard need one more permission'),
-      h('div.small.muted', 'On the Mac, open System Settings → Privacy & Security → Accessibility and turn on MiniLink Turbo, then restart Turbo.'),
+      h('div.small.muted', 'On the Mac, open System Settings → Privacy & Security → Device Control and Data Access (called Accessibility on older macOS) and turn on MiniLink Turbo, then restart Turbo.'),
     ),
     h('div.row-gap',
       h('button.btn.sm.primary', { onclick: restartTurbo }, icon('restart', 14), 'Restart Turbo'),
@@ -1062,6 +1197,7 @@ export function mountScreen(el) {
         deskOnly(r.logBtn),
         onMac ? h('button.btn.sm', { title: 'Open the Mac in Apple’s Screen Sharing app, the smoothest viewer on a Mac', onclick: openScreenSharingApp }, icon('screen', 14), 'Screen Sharing app') : null,
         h('button.btn.sm.icon-only.desk-only', { title: 'Full screen (F11)', onclick: toggleFullscreen }, icon('maximize', 14)),
+        r.ultraBtn,
       ),
     ),
     h('div.vnc-stage', r.canvasHost, r.overlay, r.blackHint, r.lockHint, r.inputHint, r.logPanel, r.phoneKbd.bar),
